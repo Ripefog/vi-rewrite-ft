@@ -104,39 +104,85 @@ axit uric gen gout kali natri polyp oxy oxi laser type beta omega botox calo yog
 heroin dengue pylori purin biotin logic logo gas vali balo tivi kaki tote nylon python radar
 diesel code token sale seal gym lag note iphone youtube telecom visa load login
 """.split())
+# units / abbreviations without vowels that are legitimately written in Vietnamese text
+UNIT_WHITELIST = set("""
+mg mcg kg km cm mm nm ml dl gr hz khz mhz ghz kb mb gb tb ms ppm hp mr dr st spp vn http https www
+""".split())
 _TOKEN_RE = re.compile(r"[^\W_]+")
+_URL_RE = re.compile(r"(?:https?://|www\.)\S+|\S+@\S+\.\S+")
 _VIET_CONS_RUN = {"ch", "gh", "kh", "ng", "ngh", "nh", "ph", "th", "tr", "dd"}  # dd = telex đ
+_TELEX_RE = re.compile(r"aa|ee|oo|dd|aw|ow|uw|[aeiouy][sfrxj]$")
+_TELEX_SUBS = [("dd", "đ"), ("uow", "ươ"), ("aa", "â"), ("aw", "ă"), ("ee", "ê"), ("oo", "ô"),
+               ("ow", "ơ"), ("uw", "ư")]
+_TELEX_TONES = {"s": "\u0301", "f": "\u0300", "r": "\u0309", "x": "\u0303", "j": "\u0323"}
 
 
-def _is_foreign(tok: str) -> bool:
+def _is_telex(low: str) -> bool:
+    """True if a raw telex key sequence decodes to a valid syllable (vieetj -> việt)."""
+    if not _TELEX_RE.search(low):
+        return False
+    tone = ""
+    if low[-1] in _TELEX_TONES and len(low) > 1:
+        low, tone = low[:-1], _TELEX_TONES[low[-1]]
+    for a, b in _TELEX_SUBS:
+        low = low.replace(a, b)
+    if tone:
+        i = max((k for k, c in enumerate(low) if c in VOWELS), default=-1)
+        if i < 0:
+            return False
+        low = low[:i + 1] + tone + low[i + 1:]
+    return is_valid_syllable(unicodedata.normalize("NFC", low))
+_SENT_START = set('.!?…\n:;-–—•*"“”\'([')
+
+
+def _is_foreign(tok: str, initial: bool = False) -> bool:
+    """True if tok should be left out of the ratio. `initial` = sentence-initial token."""
     low = tok.lower()
     if any(c.isdigit() for c in tok) or (len(tok) >= 2 and tok.isupper()):
         return True
-    if any(c.isupper() for c in tok[1:]) or set(low) & set("fjwz") or low in FOREIGN_WHITELIST:
+    if any(c.isupper() for c in tok[1:]) or low in FOREIGN_WHITELIST or low in UNIT_WHITELIST:
+        return True
+    plain_invalid = strip_diacritics(tok) == tok and not is_valid_syllable(tok)
+    # Undiacritized non-syllables are foreign unless they look like noise:
+    #  - telex input that decodes to a syllable (vieetj, ddepj, ddaau), lowercase or
+    #    sentence-initial (so English "container", "zoom" are not mistaken for telex),
+    #  - vowelless tokens (dc, mk, ntn, tks), except whitelisted units,
+    #  - capitalized tokens only count as proper nouns (Sony, Biden) mid-sentence or if
+    #    len>=4; sentence-initial short ones (Ko, Dc) count as invalid.
+    # Otherwise excluded: f/j/w/z, >7 letters (amoxicillin), non-Vietnamese consonant runs.
+    if plain_invalid and (tok.islower() or initial) and _is_telex(low):
+        return False
+    if set(low) & set("fjwz"):
         return True
     if len(tok) == 1:
         return not is_valid_syllable(tok)  # single letters: units, labels, "vitamin C"
-    # Generic foreign-word rule: a token with no Vietnamese diacritics that fails the
-    # syllable grammar AND is capitalized (proper noun: Sony, Biden), longer than any
-    # Vietnamese syllable (>7 letters: amoxicillin) or has a non-Vietnamese consonant
-    # run ("bl", "str", "ck") is excluded. Lowercase short typos ("ddaau") still count.
-    if strip_diacritics(tok) == tok and not is_valid_syllable(tok):
+    if plain_invalid:
+        if not re.search(r"[aeiouy]", low):
+            return False
+        if tok[0].isupper() and (not initial or len(tok) >= 4):
+            return True
         runs = re.findall(r"[^aeiouy]{2,}", low)
-        return tok[0].isupper() or len(tok) > 7 or any(r not in _VIET_CONS_RUN for r in runs)
+        return len(tok) > 7 or any(r not in _VIET_CONS_RUN for r in runs)
     return False
 
 
 def valid_syllable_ratio(s: str) -> float:
     """Share of countable tokens that are valid Vietnamese syllables.
 
-    Excluded (not counted): tokens with digits, ALL-CAPS tokens (len>=2), internal
-    capitals (eSIM), tokens with f/j/w/z, FOREIGN_WHITELIST, single letters that are not
-    syllables (m, C, x), and the generic foreign rule in _is_foreign. Returns 0.0 when nothing is countable (e.g. pure numbers/English).
+    URLs/emails are dropped first. Excluded (not counted): tokens with digits, ALL-CAPS
+    (len>=2), internal capitals (eSIM), FOREIGN_WHITELIST/UNIT_WHITELIST, f/j/w/z, single
+    non-syllable letters, and the foreign rule in _is_foreign. Teencode/telex (ko, dc,
+    vieetj) is counted as invalid. Returns 0.0 when nothing is countable.
     """
-    toks = [t for t in _TOKEN_RE.findall(s) if not _is_foreign(t)]
-    if not toks:
-        return 0.0
-    return sum(is_valid_syllable(t) for t in toks) / len(toks)
+    s = _URL_RE.sub(" ", s)
+    ok = n = 0
+    for m in _TOKEN_RE.finditer(s):
+        prev = s[:m.start()].rstrip(" \t")
+        if _is_foreign(m.group(0), initial=not prev or prev[-1] in _SENT_START):
+            continue
+        n += 1
+        ok += is_valid_syllable(m.group(0))
+    return ok / n if n else 0.0
 
 
 # ---------------------------------------------------------------- normalization
@@ -170,11 +216,15 @@ def normalize_text(s: str) -> str:
     s = re.sub(r"[ \t  -  　]+", " ", s)
     s = re.sub(r" *\n *", "\n", s)
     s = re.sub(r"\n{3,}", "\n\n", s).strip()
+    # mask URLs/emails so punctuation and tone passes don't touch them
+    urls: list[str] = []
+    s = _URL_RE.sub(lambda m: urls.append(m.group(0)) or f"\ue000{len(urls) - 1}\ue001", s)
     # glued punctuation: "không?Cảm" -> "không? Cảm"; "." / ":" only lower->Upper so
     # numbers (3.5, v1.2), domains (google.com) and abbreviations (TP.HCM) are kept.
     s = re.sub(rf"([?!;,])(?=[{_UP}{_LOW}])", r"\1 ", s)
     s = re.sub(rf"(?<=[{_LOW}])([.:])(?=[{_UP}][{_LOW}])", r"\1 ", s)
-    return _WORD_RE.sub(_old_style_word, s)
+    s = _WORD_RE.sub(_old_style_word, s)
+    return re.sub("\ue000(\\d+)\ue001", lambda m: urls[int(m.group(1))], s)
 
 
 def strip_diacritics(s: str) -> str:

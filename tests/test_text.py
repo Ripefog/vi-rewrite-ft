@@ -86,3 +86,27 @@ def test_segment_overlong_sentence_is_hard_split():
 def test_strip_diacritics_and_tone_key():
     assert strip_diacritics("Đường phố Hà Nội") == "Duong pho Ha Noi"
     assert tone_style_key("Hoà THUỶ") == tone_style_key("hòa thủy") == "hòa thủy"
+
+
+def test_normalize_leaves_urls_and_emails_untouched():
+    for s in ["xem https://viettel.vn/goi-cuoc?ma=V120&ky=30N nhé",
+              "https://x.vn/a?b=Cd,Ef",
+              "link https://vn.com/Hoà?x=1;Y và www.abc.vn/thuỷ?a=1,b=2",
+              "gửi về cskh.hoà@mail.vn,cảm ơn"]:
+        out = normalize_text(s)
+        for tok in s.split():
+            if "://" in tok or tok.startswith("www.") or "@" in tok:
+                assert tok.split(",cảm")[0] in out, (s, out)
+    assert normalize_text("xem https://a.vn/x?y=1 nhé?Cảm ơn") == "xem https://a.vn/x?y=1 nhé? Cảm ơn"
+
+
+def test_valid_ratio_counts_teencode_and_telex():
+    assert valid_syllable_ratio("mk vs bn đi chơi") < 0.97
+    assert valid_syllable_ratio("Ko biết") < 1
+    assert valid_syllable_ratio("Dc thì đi") < 1
+    assert valid_syllable_ratio("tks bn nha") < 0.97
+    assert valid_syllable_ratio("hôm nay vieetj nam ddepj quá") < 0.97
+    assert valid_syllable_ratio("Ddaau quá") < 1
+    # foreign proper nouns, units, URLs stay excluded
+    assert valid_syllable_ratio("Ông Biden gặp Sony, uống 5 mg/ngày, xem https://abc.vn") == 1.0
+    assert valid_syllable_ratio("Sony ra mắt máy mới") == 1.0
