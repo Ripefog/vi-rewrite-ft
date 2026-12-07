@@ -1,4 +1,4 @@
-"""CLI: python -m vrw.cli fetch|adapt [--only a,b] | peek <name> -n N | clean"""
+"""CLI: python -m vrw.cli fetch|adapt [--only a,b] | peek <name> -n N | clean | glossary"""
 from __future__ import annotations
 
 import argparse
@@ -139,7 +139,15 @@ def main(argv: list[str] | None = None) -> int:
     cl.add_argument("--reports", default="data/reports")
     cl.add_argument("--workers", type=int, default=12)
     cl.add_argument("--dropped-dir", default="data/reports/dropped_samples")
+    gl = sub.add_parser("glossary")
+    gl.add_argument("--clean", default="data/clean")
+    gl.add_argument("--lexicon", default="data/raw")
+    gl.add_argument("--out", default="data/glossary")
+    gl.add_argument("--only", default=None, help="comma-separated domains")
     a = ap.parse_args(argv)
+    if a.cmd == "glossary":
+        from vrw import glossary
+        return glossary.run(a.clean, a.lexicon, a.out, [x for x in a.only.split(",") if x] if a.only else None)
     if a.cmd == "adapt":
         return adapt(a.raw, a.out, [x for x in a.only.split(",") if x] if a.only else None)
     if a.cmd == "peek":
