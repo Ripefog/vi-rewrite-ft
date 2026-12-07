@@ -1,0 +1,7 @@
+.env
+data/
+.venv-*
+ckpt/
+outputs/
+ext/
+.superpowers/
