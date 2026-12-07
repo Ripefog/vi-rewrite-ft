@@ -18,14 +18,36 @@ _GREETING = re.compile(
 # "Nguyễn Thị A(1994) Trả lời Được giải đáp bởiBác sĩ ... Vinmec ..." header (to end of line)
 _ASKER = re.compile(r"(?:[^\W\d_]+ ){0,5}[^\W\d_]+\s*\(\d{4}\)\s*Trả lời\s*")
 _ANSWERED_BY = re.compile(r"Được giải đáp bởi[^\n]*", re.I)
-# answer intro: [Với câu hỏi "...",] [Để trả lời câu hỏi trên,] bác sĩ [xin] giải đáp như sau:
+# answer intro, only at the start of a text/segment. Variants handled:
+#   [Với câu hỏi "...",] [Để trả lời câu hỏi (trên|của bạn),] [bác sĩ|dược sĩ|chuyên gia] [xin [phép] [được]]
+#   (giải đáp|trả lời|tư vấn) [câu hỏi|thắc mắc][:] ["..."] [của bạn] như sau:
+_Q = r"[“\"‘][^”\"“]{1,500}[”\"’]"
+_WHO = r"(?:bạn|anh|chị|em|cô|chú|cháu|ông|bà)"
 _INTRO = re.compile(
-    r"(?:Với câu hỏi\s*[“\"][^”\"]*[”\"]\s*,?\s*)?(?:Để trả lời câu hỏi trên\s*,?\s*)?"
-    r"(?:bác sĩ|dược sĩ)\s+(?:xin\s+)?(?:được\s+)?(?:giải đáp|trả lời|tư vấn)\s+như sau\s*:?\s*", re.I)
-_CREDIT_PREFIX = r"(?:(?:Bài viết|Nội dung video|Nội dung bài viết|Nội dung|Video)\s+)?"
-_CREDIT = re.compile(_CREDIT_PREFIX + r"được tư vấn chuyên môn(?: bởi| của)?.{0,400}?"
-                     r"(?:Bệnh viện|BV|Phòng khám|Trung tâm)[^\n.]*(?:\n\.|\.)?", re.I | re.S)
-_CREDIT_LINE = re.compile(r"^[^\n]*được tư vấn chuyên môn[^\n]*$", re.I | re.M)
+    rf"^\s*(?:(?:Với|Về) câu hỏi\s*[:,]?\s*(?:{_Q})?\s*(?:của {_WHO}\s*)?[,:]?\s*)?"
+    r"(?:Để trả lời câu hỏi(?: trên| của " + _WHO + r")?\s*,?\s*)?"
+    r"(?:(?:bác sĩ|dược sĩ|chuyên gia)\s+)?(?:xin\s+(?:phép\s+)?(?:được\s+)?)?"
+    rf"(?:giải đáp|trả lời|tư vấn)\s*(?:câu hỏi|thắc mắc)?\s*[:,]?\s*(?:{_Q})?\s*(?:của {_WHO}\s*)?"
+    r"như sau\s*:?\s*", re.I)
+# "Với câu hỏi “...” của bạn, <answer>" / "Với câu hỏi “...” như sau: <answer>"
+_INTRO_Q = re.compile(rf"^\s*Với câu hỏi\s*[:,]?\s*{_Q}\s*(?:của {_WHO}\s*)?(?:như sau\s*[:,]?|[,:])\s*", re.I)
+# credit: only the "Bài viết / Nội dung video ... được tư vấn chuyên môn bởi|của ..." header form,
+# at the start of a line/sentence and short
+_CREDIT_HEAD = r"(?:^|(?<=[.!?]\s))(?:Bài viết|Nội dung video|Nội dung bài viết|Nội dung|Video)\s+được tư vấn chuyên môn (?:bởi|của)"
+_CREDIT = re.compile(_CREDIT_HEAD + r".{0,250}?(?:Bệnh viện|BV|Phòng khám)(?:[^\n.]|\.(?=\S))*(?:\n\.|\.)?",
+                     re.I | re.S | re.M)
+_CREDIT_LINE = re.compile(_CREDIT_HEAD + r"[^\n]*$", re.I | re.M)
+MAX_CREDIT_WORDS = 60
+
+
+def _drop_credit_line(m: re.Match) -> str:
+    return "" if len(m.group(0).split()) <= MAX_CREDIT_WORDS else m.group(0)
+
+
+def strip_intro(s: str) -> str:
+    return _INTRO_Q.sub("", _INTRO.sub("", s, count=1), count=1)
+
+
 _SIGNOFF = re.compile(
     r"^(?:mong bác sĩ giải đáp\s*[,.]?\s*)?(?:(?:em|cháu|tôi|mình|con|xin)\s+)?(?:xin\s+)?(?:chân thành\s+)?"
     r"cảm ơn(?:\s+bác sĩ)?(?:\s+(?:rất\s+)?nhiều)?(?:\s+ạ)?\s*[.!]*$", re.I)
@@ -56,10 +78,10 @@ def medical_clean(s: str, role: str | None = None) -> str:
     s = _GLUE.sub(r"\1 ", s or "")
     s = _ASKER.sub("", s)
     s = _ANSWERED_BY.sub("", s)
-    s = _CREDIT.sub("", s)
-    s = _CREDIT_LINE.sub("", s)
+    s = _CREDIT.sub(lambda m: "" if len(m.group(0).split()) <= MAX_CREDIT_WORDS else m.group(0), s)
+    s = _CREDIT_LINE.sub(_drop_credit_line, s)  # fallback: short credit line without a hospital name
     s = _strip_greeting(s)
-    s = _INTRO.sub("", s)
+    s = strip_intro(s)
     s = _strip_greeting(s)
     if role == "question":
         s = _strip_signoffs(s)
@@ -72,7 +94,7 @@ def _norm(raw, extra):
 
 
 def _post(u: str) -> str:
-    return _cap_first(_strip_greeting(u).strip())
+    return _cap_first(strip_intro(_strip_greeting(u)).strip())
 
 
 def _medqa(spec, raw_dir):

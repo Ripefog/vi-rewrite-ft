@@ -285,3 +285,34 @@ def test_medical_question_signoff(adapt):
 
 def test_medical_capitalises_segment_start(adapt):
     assert _one(adapt, "dqdung_medqa", "em bị đau bụng có sao không?") == ["Em bị đau bụng có sao không?"]
+
+
+def test_medical_intro_variants(adapt):
+    cases = [
+        "Bác sĩ xin được giải đáp câu hỏi: “Trật khớp có sao không?” như sau: Trật khớp là do chấn thương.",
+        "Với câu hỏi “Trật khớp có sao không?”, xin được giải đáp như sau: Trật khớp là do chấn thương.",
+        "Với câu hỏi “Trật khớp có sao không?” như sau: Trật khớp là do chấn thương.",
+        "Với câu hỏi: “Trật khớp có sao không?” của bạn, Trật khớp là do chấn thương.",
+        "Bác sĩ xin giải đáp thắc mắc “Trật khớp có sao không?” của bạn như sau:\nTrật khớp là do chấn thương.",
+        "Để trả lời câu hỏi của bạn, bác sĩ xin được trả lời như sau: Trật khớp là do chấn thương.",
+    ]
+    for c in cases:
+        assert _one(adapt, "dqdung_medqa", "Hỏi gì đó nhỉ?", c, "answer") == ["Trật khớp là do chấn thương."], c
+    keep = "Để trả lời chính xác nhất bác sĩ cần bạn cung cấp thêm thông tin."
+    assert _one(adapt, "dqdung_medqa", "Hỏi gì đó nhỉ?", keep, "answer") == [keep]
+
+
+def test_medical_credit_regression_keeps_content():
+    from vrw.adapters.medical import medical_clean
+    a = "Bệnh nhân cần được tư vấn chuyên môn trước khi dùng thuốc. Hãy uống đủ nước."
+    assert medical_clean(a, "answer") == a
+    b = "Bạn nên được tư vấn chuyên môn kỹ hơn nhé. Bạn có thể đến Bệnh viện Chợ Rẫy để khám. Chúc bạn khỏe."
+    assert medical_clean(b, "answer") == b
+
+
+def test_credit_line_with_dotted_abbrev_and_flat_form():
+    from vrw.adapters.medical import medical_clean
+    t = "Bài viết được tư vấn chuyên môn bởi ThS.BS Nguyễn Anh Duy Tùng – Trung tâm Thông tin Y khoa, Bệnh viện Đa khoa Tâm Anh TP.HCM.\nMục lục"
+    assert medical_clean(t) == "Mục lục"
+    f = "Bài viết được tư vấn chuyên môn bởi Thạc sĩ, Bác sĩ A - Khoa Nhi - Bệnh viện Đa khoa Quốc tế Vinmec Times City. Viêm bàng quang là bệnh phổ biến."
+    assert medical_clean(f) == "Viêm bàng quang là bệnh phổ biến."
