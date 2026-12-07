@@ -58,48 +58,6 @@ shynbui:
   max_rows: 60000
   license: apache-2.0
   gated: false
-csconda:
-  source: hf
-  hf_id: ura-hcmut/Vietnamese-Customer-Support-QA
-  configs: []
-  splits: []
-  kind:
-  - noisy
-  domain: cskh
-  columns:
-    question: question
-    answer: answer
-    type: type
-  max_rows: null
-  license: cc-by-nc-4.0
-  gated: true
-visfd:
-  source: hf
-  hf_id: visolex/ViSFD
-  configs: []
-  splits: []
-  kind:
-  - noisy
-  domain: sales
-  columns:
-    text: comment
-  max_rows: null
-  license: unknown
-  gated: false
-uts_bank:
-  source: hf
-  hf_id: undertheseanlp/UTS2017_Bank
-  configs:
-  - classification
-  splits: []
-  kind:
-  - noisy
-  domain: tai_chinh
-  columns:
-    text: text
-  max_rows: null
-  license: apache-2.0
-  gated: false
 vifinqa:
   source: hf
   hf_id: AIGuruTinix/ViFinQA
@@ -198,19 +156,6 @@ bkai_news:
   max_rows: 80000
   license: apache-2.0
   gated: true
-viocd:
-  source: hf
-  hf_id: tarudesu/ViOCD
-  configs: []
-  splits: []
-  kind:
-  - noisy
-  domain: sales
-  columns:
-    text: review
-  max_rows: null
-  license: unknown
-  gated: false
 ecom_ner:
   source: hf
   hf_id: tnhyen/vietnamese-ecommerce-ner
@@ -247,22 +192,6 @@ vietent:
     group: group
   max_rows: null
   license: cc-by-4.0
-  gated: false
-viettel_faq:
-  source: web
-  hf_id: null
-  url: hub.vietteltelecom.vn/vx/ho-tro/cau-hoi-thuong-gap
-  configs: []
-  splits: []
-  kind:
-  - clean
-  - lexicon
-  domain: telecom
-  columns:
-    question: question
-    answer: answer
-  max_rows: null
-  license: site ToS
   gated: false
 asr_corr:
   source: hf
@@ -344,6 +273,133 @@ stock_symbols:
   columns:
     symbol: symbol
     name: name
+  max_rows: null
+  license: unknown
+  gated: false
+tourmii_errors:
+  source: hf
+  hf_id: tourmii/vietnamese-corrector-errors
+  configs: []
+  splits:
+  - train
+  kind:
+  - pair
+  domain: chung
+  columns:
+    src: noisy
+    tgt: gt
+    error_type: type
+  max_rows: 600000
+  license: apache-2.0
+  gated: false
+iamhieu_spell:
+  source: hf
+  hf_id: iAmHieu2012/vietnamese-spelling-correction-dataset
+  configs: []
+  splits:
+  - train
+  kind:
+  - pair
+  domain: chung
+  columns:
+    src: source
+    tgt: target
+  max_rows: 150000
+  license: unknown
+  gated: false
+votrongtinh_spell:
+  source: hf
+  hf_id: VoTrongTinh/nlp_vietnamese_spelling_v2
+  configs: []
+  splits:
+  - train
+  kind:
+  - pair
+  domain: chung
+  columns:
+    src: error_sentence
+    tgt: correct_sentence
+    error_type: label
+  max_rows: null
+  license: apache-2.0
+  gated: false
+owennn_diacritics:
+  source: hf
+  hf_id: Owennn298/vietnamese-diacritics-restoration
+  configs: []
+  splits:
+  - train
+  - validation
+  - test
+  kind:
+  - pair
+  domain: phap_ly
+  columns:
+    src: input
+    tgt: target
+    difficulty: difficulty
+  max_rows: null
+  license: cc-by-4.0
+  gated: false
+ducbinh31:
+  source: hf
+  hf_id: duc-binh/vietnamese-correction-3.1
+  configs: []
+  splits:
+  - train
+  kind:
+  - pair
+  domain: chung
+  columns:
+    src: input
+    tgt: output
+  max_rows: null
+  license: unknown
+  gated: false
+teencode_216k:
+  source: hf
+  hf_id: 52100176-NguyenTrongDat/Data_teencode
+  configs: []
+  splits:
+  - train
+  kind:
+  - pair
+  domain: chung
+  columns:
+    src: error_text
+    tgt: correct_text
+  max_rows: 60000
+  license: unknown
+  gated: false
+devnguyen_address:
+  source: hf
+  hf_id: devnguyen125/vi-address-correction
+  configs: []
+  splits:
+  - train
+  - test
+  kind:
+  - pair
+  domain: chung
+  columns:
+    src: input
+    tgt: output
+  max_rows: null
+  license: unknown
+  gated: false
+devnguyen_bizname:
+  source: hf
+  hf_id: devnguyen125/vi-business-name-correction
+  configs: []
+  splits:
+  - train
+  - test
+  kind:
+  - pair
+  domain: kinh_te
+  columns:
+    src: input
+    tgt: output
   max_rows: null
   license: unknown
   gated: false

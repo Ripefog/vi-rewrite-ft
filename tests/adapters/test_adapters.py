@@ -9,8 +9,15 @@ from tests.adapters.conftest import fixture_rows
 
 REG = load_registry()
 
-PAIR = {"vsec": 4, "vilexnorm": 4, "shynbui": 4, "asr_corr": 4}
-NOISY = {"visfd": ("sales", 4), "uts_bank": ("tai_chinh", 4), "viocd": ("sales", 4)}
+PAIR = {"vsec": 4, "vilexnorm": 4, "shynbui": 4, "asr_corr": 4, "tourmii_errors": 4, "iamhieu_spell": 4,
+        "votrongtinh_spell": 4, "ducbinh31": 4, "teencode_216k": 4, "devnguyen_address": 4,
+        "devnguyen_bizname": 4}
+# registry name -> (src column, tgt column) of the fixture rows
+NEW_PAIR_COLS = {"tourmii_errors": ("noisy", "gt"), "iamhieu_spell": ("source", "target"),
+                 "votrongtinh_spell": ("error_sentence", "correct_sentence"),
+                 "owennn_diacritics": ("input", "target"), "ducbinh31": ("input", "output"),
+                 "teencode_216k": ("error_text", "correct_text"), "devnguyen_address": ("input", "output"),
+                 "devnguyen_bizname": ("input", "output")}
 
 
 def check_common(recs, name):
@@ -26,7 +33,7 @@ def check_common(recs, name):
 
 
 def test_all_fetched_have_adapters():
-    for n in ["vsec", "vilexnorm", "coung21", "shynbui", "asr_corr", "csconda", "visfd", "uts_bank", "viocd",
+    for n in ["vsec", "vilexnorm", "coung21", "shynbui", "asr_corr", *NEW_PAIR_COLS,
               "vifinqa", "namsyntax_news", "bkai_news", "vi_healthcare", "dqdung_medqa", "hungnm_medqa",
               "vihealthcorpus", "vietent", "ecom_ner", "ecom_alpaca"]:
         assert n in ADAPTERS
@@ -38,7 +45,7 @@ def test_pairs(adapt, name, n):
     recs = adapt(name)
     assert len(recs) == n
     check_common(recs, name)
-    assert all(r.kind == "pair" and r.domain == "chung" and r.src and r.tgt and r.text is None for r in recs)
+    assert all(r.kind == "pair" and r.domain == REG[name].domain and r.src and r.tgt and r.text is None for r in recs)
 
 
 def test_eval_sets_marked_test(adapt):
@@ -74,28 +81,37 @@ def test_coung21_dev_sample_3000(adapt):
     assert [r.id for r in recs] == [r.id for r in again]
 
 
-@pytest.mark.parametrize("name", NOISY)
-def test_noisy(adapt, name):
-    dom, n = NOISY[name]
+@pytest.mark.parametrize("name", NEW_PAIR_COLS)
+def test_new_pair_direction_and_ids(adapt, name):
+    rows = fixture_rows(name)
     recs = adapt(name)
     check_common(recs, name)
-    assert len(recs) == n and all(r.kind == "noisy" and r.domain == dom and r.text for r in recs)
+    assert len(recs) == len(rows) and all(r.kind == "pair" for r in recs)
+    s, t_ = NEW_PAIR_COLS[name]
+    by_split = {}
+    for row in rows:
+        sp = row.get("_split", "train")
+        k = by_split.get(sp, 0)
+        by_split[sp] = k + 1
+        r = next(x for x in recs if x.meta["doc_id"] == f"{name}:{sp}:{k}")
+        assert r.src == normalize_text(row[s]) and r.tgt == normalize_text(row[t_])
 
 
-def test_csconda_two_records_per_row(adapt):
-    rows = fixture_rows("csconda")
-    recs = adapt("csconda")
-    check_common(recs, "csconda")
-    assert all(r.kind == "noisy" and r.domain == "cskh" for r in recs)
-    assert {r.meta["role"] for r in recs} == {"customer", "agent"}
-    assert all(r.meta["type"] for r in recs)
-    assert len(recs) <= 2 * len(rows)
-    assert all(len(r.text.split()) >= 3 for r in recs)
+@pytest.mark.parametrize("name,col", [("tourmii_errors", "type"), ("votrongtinh_spell", "label")])
+def test_error_type_meta(adapt, name, col):
+    rows, recs = fixture_rows(name), adapt(name)
+    assert [r.meta["error_type"] for r in recs] == [row[col] for row in rows]
 
 
-def test_csconda_drops_short(adapt):
-    recs = adapt("csconda", [{"question": "dạ ạ", "answer": "Dạ bên em hỗ trợ anh nhé ạ.", "type": "General"}])
-    assert [r.meta["role"] for r in recs] == ["agent"]
+def test_owennn_splits(adapt):
+    recs = adapt("owennn_diacritics")
+    check_common(recs, "owennn_diacritics")
+    assert all(r.domain == "phap_ly" and r.meta["difficulty"] for r in recs)
+    by = {}
+    for r in recs:
+        by.setdefault(r.meta["orig_split"], set()).add(r.meta.get("split"))
+    assert by == {"train": {None}, "validation": {"dev"}, "test": {"test"}}
+    assert {r.meta["doc_id"] for r in recs} >= {"owennn_diacritics:test:0", "owennn_diacritics:validation:0"}
 
 
 def test_vifinqa(adapt):
