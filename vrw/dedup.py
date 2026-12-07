@@ -24,11 +24,12 @@ def _norm(s: str) -> str:
     return " ".join(strip_diacritics(s.lower()).split())
 
 
+def _shingle_text(s: str) -> str:
+    return " ".join(tone_style_key(s).split())
+
+
 def shingles(s: str) -> set[bytes]:
-    """Word 5-grams for texts of >=5 words, character 5-grams for shorter ones."""
-    w = s.split()
-    if len(w) >= SHINGLE_N:
-        return {" ".join(w[i:i + SHINGLE_N]).encode() for i in range(len(w) - SHINGLE_N + 1)}
+    """Character 5-grams of the (already normalized) text, for every length."""
     return {s[i:i + SHINGLE_N].encode() for i in range(max(1, len(s) - SHINGLE_N + 1))}
 
 
@@ -60,7 +61,7 @@ def dedup_with_stats(records: Iterable[Record], key: Literal["text", "tgt"],
         else:
             seen.add(n)
             cand.append((r, n))
-    sigs = _signatures([n for _, n in cand], workers)
+    sigs = _signatures([_shingle_text(_key_text(r, key)) for r, _ in cand], workers)
     lsh = MinHashLSH(threshold=near_threshold, num_perm=NUM_PERM)
     for i, ((r, _), hv) in enumerate(zip(cand, sigs)):
         m = MinHash(num_perm=NUM_PERM, seed=1, hashvalues=hv, scheme="affine32")
@@ -89,12 +90,15 @@ def decontaminate(train: list[Record], tests: list[Record], n: int = 8) -> list[
 def decontaminate_with_stats(train: list[Record], tests: list[Record], n: int = 8
                              ) -> tuple[list[Record], list[Record]]:
     bad: set[int] = set()
+    full: set[str] = set()  # whole normalized test sentences (covers those shorter than n words)
     for t in tests:
         for s in (t.src, t.tgt, t.text):
             if s:
                 bad.update(hash(g) for g in _ngrams(s, n))
+                full.add(_shingle_text(s))
     kept, dropped = [], []
     for r in train:
-        hit = any(hash(g) in bad for s in (r.src, r.tgt, r.text) if s for g in _ngrams(s, n))
+        hit = (r.text or r.src or r.tgt or "") and _shingle_text(r.text or r.src or r.tgt or "") in full
+        hit = hit or any(hash(g) in bad for s in (r.src, r.tgt, r.text) if s for g in _ngrams(s, n))
         (dropped if hit else kept).append(r)
     return kept, dropped

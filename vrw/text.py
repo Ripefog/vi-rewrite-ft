@@ -1,6 +1,7 @@
 """Vietnamese text utilities: normalization, syllable validation, segmentation."""
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 
@@ -210,7 +211,7 @@ def _old_style_word(m: re.Match) -> str:
 
 
 def normalize_text(s: str) -> str:
-    s = unicodedata.normalize("NFC", s).replace("\r\n", "\n").replace("\r", "\n")
+    s = unicodedata.normalize("NFC", html.unescape(s)).replace("\r\n", "\n").replace("\r", "\n")
     s = _INVISIBLE_RE.sub("", s)
     s = "".join(c if c in "\n\t" or unicodedata.category(c) != "Cc" else "" for c in s)
     s = re.sub(r"[ \t  -  　]+", " ", s)

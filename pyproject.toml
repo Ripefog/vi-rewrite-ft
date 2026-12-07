@@ -12,6 +12,7 @@ dependencies = [
   "huggingface_hub",
   "pyarrow",
   "datasketch",
+  "rapidfuzz",
   "regex",
   "pyyaml",
   "tqdm",

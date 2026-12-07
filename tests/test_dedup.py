@@ -22,9 +22,10 @@ def test_dedup_exact_ignores_case_and_diacritics():
 
 
 def test_dedup_near():
-    # 20 words, last word differs: word-5-gram Jaccard 15/17 >= 0.8
-    base = "một hai ba bốn năm sáu bảy tám chín mười mười_một mười_hai mười_ba mười_bốn mười_lăm mười_sáu mười_bảy mười_tám mười_chín"
-    out = dedup([rec(1, base + " hai_mươi"), rec(2, base + " ba_mươi")], key="text")
+    # 20 words, ONE mid-sentence word differs
+    w = "một hai ba bốn năm sáu bảy tám chín mười mười_một mười_hai mười_ba mười_bốn mười_lăm mười_sáu mười_bảy mười_tám mười_chín hai_mươi".split()
+    w2 = list(w); w2[10] = "khác"
+    out = dedup([rec(1, " ".join(w)), rec(2, " ".join(w2))], key="text")
     assert [r.id for r in out] == ["1"]
 
 
@@ -41,4 +42,10 @@ def test_dedup_pair_on_tgt():
 def test_decontaminate():
     vsec = Record(id="v", source="vsec", domain="chung", kind="pair", src=A + " sai", tgt=A, meta={"split": "test"})
     train = [rec(1, "Tin tức: " + A + " và kết thúc."), rec(2, "Giá cổ phiếu ngân hàng tăng mạnh trong phiên giao dịch sáng nay do dòng tiền")]
+    assert [r.id for r in decontaminate(train, [vsec])] == ["2"]
+
+
+def test_decontaminate_short_sentence():
+    vsec = Record(id="v", source="vsec", domain="chung", kind="pair", src="Tôi đi học nhé", tgt="Tôi đi học nhé.", meta={"split": "test"})
+    train = [rec(1, "tôi đi học nhé."), rec(2, "Tôi đi chợ nhé")]
     assert [r.id for r in decontaminate(train, [vsec])] == ["2"]

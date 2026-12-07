@@ -110,3 +110,7 @@ def test_valid_ratio_counts_teencode_and_telex():
     # foreign proper nouns, units, URLs stay excluded
     assert valid_syllable_ratio("Ông Biden gặp Sony, uống 5 mg/ngày, xem https://abc.vn") == 1.0
     assert valid_syllable_ratio("Sony ra mắt máy mới") == 1.0
+
+
+def test_normalize_unescapes_html_entities():
+    assert normalize_text("Dolce&amp; Gabbana &quot;Nhất&quot;") == 'Dolce& Gabbana "Nhất"'
