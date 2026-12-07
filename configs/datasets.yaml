@@ -129,6 +129,7 @@ namsyntax_news:
     '*': chung
   columns:
     text: text
+    label: label
   max_rows: 120000
   license: apache-2.0
   gated: false
@@ -225,6 +226,8 @@ ecom_ner:
   columns:
     text: text
     entities: entities
+    id: id
+    quality: quality
   max_rows: null
   license: cc-by-nc-sa-4.0
   gated: false
