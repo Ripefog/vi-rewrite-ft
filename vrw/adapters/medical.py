@@ -34,9 +34,9 @@ _INTRO_Q = re.compile(rf"^\s*Với câu hỏi\s*[:,]?\s*{_Q}\s*(?:của {_WHO}\s
 # credit: only the "Bài viết / Nội dung video ... được tư vấn chuyên môn bởi|của ..." header form,
 # at the start of a line/sentence and short
 _CREDIT_HEAD = r"(?:^|(?<=[.!?]\s))(?:Bài viết|Nội dung video|Nội dung bài viết|Nội dung|Video)\s+được tư vấn chuyên môn (?:bởi|của)"
-_CREDIT = re.compile(_CREDIT_HEAD + r".{0,250}?(?:Bệnh viện|BV|Phòng khám)(?:[^\n.]|\.(?=\S))*(?:\n\.|\.)?",
+_CREDIT = re.compile(_CREDIT_HEAD + r".{0,250}?(?:Bệnh viện|BV|Phòng khám)(?:[^\n.]|\.(?=\S))*(?:\n\.|\.)?[ \t]*\n?",
                      re.I | re.S | re.M)
-_CREDIT_LINE = re.compile(_CREDIT_HEAD + r"[^\n]*$", re.I | re.M)
+_CREDIT_LINE = re.compile(_CREDIT_HEAD + r"[^\n]*\n?", re.I | re.M)
 MAX_CREDIT_WORDS = 60
 
 
@@ -75,7 +75,7 @@ def _strip_greeting(s: str) -> str:
 
 def medical_clean(s: str, role: str | None = None) -> str:
     """Scrape-glue fix + boilerplate removal (greeting, answer intro, doctor credits, question sign-off)."""
-    s = _GLUE.sub(r"\1 ", s or "")
+    s = _GLUE.sub(r"\1 ", normalize_text(s or ""))  # whitespace first: raw has "\n Bài viết ..."
     s = _ASKER.sub("", s)
     s = _ANSWERED_BY.sub("", s)
     s = _CREDIT.sub(lambda m: "" if len(m.group(0).split()) <= MAX_CREDIT_WORDS else m.group(0), s)

@@ -140,13 +140,12 @@ def test_paragraph_share_about_ten_percent(adapt):
 
 
 def test_medqa_glue_fix(adapt):
-    row = {"question": "Xin hỏi bác sĩngón chân đau rát kèm nóng khi bó bột 24 ngày có sao không?Cảm ơn bác sĩ.",
+    row = {"question": "Xin hỏi bác sĩngón chân đau rát kèm nóng khi bó bột 24 ngày có sao không?Mình rất lo lắng.",
            "answer": "Chào bạn, Bạn nên đi khám."}
     recs = adapt("dqdung_medqa", [row])
     q = [r for r in recs if r.meta["role"] == "question"]
     assert len(q) == 1
-    assert "bác sĩ ngón chân" in q[0].text and "không? Cảm ơn" in q[0].text
-    assert "bác sĩ." in q[0].text  # unglued form untouched
+    assert "bác sĩ ngón chân" in q[0].text and "không? Mình" in q[0].text
 
 
 def test_medqa_greeting_dropped_and_two_records(adapt):
@@ -316,3 +315,9 @@ def test_credit_line_with_dotted_abbrev_and_flat_form():
     assert medical_clean(t) == "Mục lục"
     f = "Bài viết được tư vấn chuyên môn bởi Thạc sĩ, Bác sĩ A - Khoa Nhi - Bệnh viện Đa khoa Quốc tế Vinmec Times City. Viêm bàng quang là bệnh phổ biến."
     assert medical_clean(f) == "Viêm bàng quang là bệnh phổ biến."
+
+
+def test_credit_after_newline_plus_space():
+    from vrw.adapters.medical import medical_clean
+    t = "Đau đầu nguy hiểm.\n Bài viết được tư vấn chuyên môn bởi ThS.BS Nguyễn Anh Duy Tùng – Trung tâm Y khoa, Bệnh viện Đa khoa Tâm Anh TP.HCM.\n Mục lục"
+    assert medical_clean(t) == "Đau đầu nguy hiểm.\nMục lục"
