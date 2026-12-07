@@ -1,4 +1,4 @@
-"""CLI: python -m vrw.cli fetch|adapt [--only a,b] | peek <name> -n N"""
+"""CLI: python -m vrw.cli fetch|adapt [--only a,b] | peek <name> -n N | clean"""
 from __future__ import annotations
 
 import argparse
@@ -40,6 +40,84 @@ def peek(interim: str, name: str, n: int, seed: int) -> int:
     return 0
 
 
+def clean(interim: str, out: str, reports: str, workers: int, dropped_dir: str | None = None) -> int:
+    """interim/*.jsonl -> clean/*.jsonl: filters, cross-source dedup per domain, decontamination."""
+    import time
+    from collections import Counter, defaultdict
+
+    from vrw.dedup import decontaminate_with_stats, dedup_with_stats
+    from vrw.filters import filter_clean, filter_noisy, filter_pair
+    from vrw.record import read_jsonl, write_jsonl
+    from vrw.registry import load_registry
+
+    t0 = time.time()
+    order = [n for n in load_registry() if (Path(interim) / f"{n}.jsonl").exists()]
+    stats = {n: {"in": 0, "out": 0, "dropped": Counter()} for n in order}
+    dropped_log: dict[str, list] = defaultdict(list)  # source -> [(reason, record)] (sampled)
+
+    def drop(r, reason):
+        stats[r.source]["dropped"][reason] += 1
+        if len(dropped_log[(r.source, reason)]) < 30:
+            dropped_log[(r.source, reason)].append(r)
+
+    tests, survivors = [], []
+    for n in order:
+        for r in read_jsonl(Path(interim) / f"{n}.jsonl"):
+            stats[n]["in"] += 1
+            if r.meta.get("split") == "test":  # eval sources pass through untouched
+                tests.append(r)
+                continue
+            ok, why = {"clean": lambda x: filter_clean(x), "noisy": filter_noisy,
+                       "pair": filter_pair}[r.kind](r)
+            if ok:
+                survivors.append(r)
+            else:
+                drop(r, why)
+        print(f"{n}: loaded+filtered ({time.time() - t0:.0f}s)", flush=True)
+
+    groups = defaultdict(list)  # (domain, key) -> records in registry order
+    for r in survivors:
+        groups[(r.domain, "tgt" if r.kind == "pair" else "text")].append(r)
+    deduped = set()
+    for (dom, key), rs in sorted(groups.items()):
+        kept, dropped = dedup_with_stats(rs, key, workers=workers)
+        for r, why in dropped:
+            drop(r, why)
+        deduped.update(id(r) for r in kept)
+        print(f"dedup {dom}/{key}: {len(rs)} -> {len(kept)} ({time.time() - t0:.0f}s)", flush=True)
+    survivors = [r for r in survivors if id(r) in deduped]  # keeps registry order
+
+    survivors, hit = decontaminate_with_stats(survivors, tests)
+    for r in hit:
+        drop(r, "decontam")
+
+    by_src = defaultdict(list)
+    for r in survivors:
+        by_src[r.source].append(r)
+    for r in tests:
+        by_src[r.source].append(r)
+    by_dom = Counter()
+    for n in order:
+        stats[n]["out"] = write_jsonl(Path(out) / f"{n}.jsonl", by_src[n])
+        for r in by_src[n]:
+            by_dom[r.domain] += 1
+    rep = {n: {"in": s["in"], "out": s["out"], "dropped": dict(s["dropped"]),
+               "loss_pct": round(100 * (1 - s["out"] / s["in"]), 1) if s["in"] else 0.0}
+           for n, s in stats.items()}
+    rp = Path(reports)
+    rp.mkdir(parents=True, exist_ok=True)
+    (rp / "filter_stats.json").write_text(
+        json.dumps({"sources": rep, "domain_out": dict(by_dom), "seconds": round(time.time() - t0)},
+                   ensure_ascii=False, indent=2), encoding="utf-8")
+    if dropped_dir:  # up to 30 examples per (source, reason), for manual review
+        d = Path(dropped_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        for (src, reason), rs in dropped_log.items():
+            write_jsonl(d / f"{src}.{reason}.jsonl", rs)
+    print(f"done in {time.time() - t0:.0f}s", flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="vrw")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -55,11 +133,19 @@ def main(argv: list[str] | None = None) -> int:
     pk.add_argument("-n", type=int, default=20)
     pk.add_argument("--seed", type=int, default=42)
     pk.add_argument("--interim", default="data/interim")
+    cl = sub.add_parser("clean")
+    cl.add_argument("--interim", default="data/interim")
+    cl.add_argument("--out", default="data/clean")
+    cl.add_argument("--reports", default="data/reports")
+    cl.add_argument("--workers", type=int, default=12)
+    cl.add_argument("--dropped-dir", default="data/reports/dropped_samples")
     a = ap.parse_args(argv)
     if a.cmd == "adapt":
         return adapt(a.raw, a.out, [x for x in a.only.split(",") if x] if a.only else None)
     if a.cmd == "peek":
         return peek(a.interim, a.name, a.n, a.seed)
+    if a.cmd == "clean":
+        return clean(a.interim, a.out, a.reports, a.workers, a.dropped_dir)
     if a.cmd == "fetch":
         only = [x for x in a.only.split(",") if x] if a.only else None
         res = fetch.fetch_all(a.out, only)
