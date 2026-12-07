@@ -214,6 +214,10 @@ ecom_ner:
   hf_id: tnhyen/vietnamese-ecommerce-ner
   configs: []
   splits: []
+  files:
+  - train.jsonl
+  - validation.jsonl
+  - test.jsonl
   kind:
   - lexicon
   - clean
