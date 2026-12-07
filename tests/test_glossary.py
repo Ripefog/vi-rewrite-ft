@@ -39,7 +39,8 @@ def test_tsv_roundtrip(tmp_path):
 
 def test_candidates_rank_domain_terms():
     fillers = ["đau đầu", "uống thuốc", "khám bệnh", "ăn mặn", "mệt mỏi", "tập thể dục", "đo mỗi sáng"]
-    dom = [f"Bệnh nhân bị tăng huyết áp, {fillers[i % 7]} và {fillers[(i * 3 + 1) % 7]}." for i in range(60)]
+    pre = ["Bệnh nhân bị", "Ông ấy mắc", "Chị đang điều trị", "Anh vừa phát hiện", "Em có"]
+    dom = [f"{pre[i % 5]} tăng huyết áp, {fillers[i % 7]} và {fillers[(i * 3 + 1) % 7]}." for i in range(60)]
     gen = [f"Hôm nay trời đẹp, tôi đi chơi cùng bạn bè số {i % 9} ở công viên." for i in range(100)]
     top = [t for t, _ in mine_candidates(dom, gen, top_k=50, min_df=5)]
     assert "tăng huyết áp" in top[:10]
@@ -60,3 +61,28 @@ def test_build_glossary_excludes_noisy_sources(tmp_path):
     ts = build_glossary("tai_chinh", tmp_path, tmp_path)
     assert not any(t.source == "tfidf" for t in ts)
     assert any(t.term == "Vietcombank" for t in ts)
+
+
+def test_variants_drop_real_words():
+    from collections import Counter
+
+    from vrw.glossary import Known
+    known = Known(terms={"itel"}, syllables={"dày", "dầy", "chuộc", "váy", "vay"},
+                  phrases=Counter({("quảng", "trị"): 5}))
+    assert "Dày" not in make_variants("Giày", known=known)
+    assert "Chuộc" not in make_variants("Chuột", known=known)
+    assert "quảng trị" not in make_variants("quản trị", known=known)
+    assert "Itel" not in make_variants("Intel", known=known)
+    assert "Vay" not in make_variants("Váy", known=known)
+    assert "quan tri" in make_variants("quản trị", known=known)
+    assert make_variants("MB") == [] or "MB" not in make_variants("MB")
+    assert make_variants("HPG") == [] or all(v != "HPG" for v in make_variants("HPG"))
+
+
+def test_junk_phrase_filters():
+    from vrw.glossary import _stop_phrase
+    for g in [("dụng", "của", "thuốc"), ("sức", "khỏe", "tổng"), ("lê", "văn"), ("hà", "nội"),
+              ("mấy", "trăm", "tỷ"), ("tâm", "anh", "tp"), ("so", "với", "hôm")]:
+        assert _stop_phrase(g), g
+    for g in [("tăng", "huyết", "áp"), ("tổng", "dư", "nợ"), ("phạm", "vi")]:
+        assert not _stop_phrase(g), g

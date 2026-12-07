@@ -12,7 +12,7 @@ import re
 import unicodedata
 import zlib
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from vrw.record import read_jsonl
@@ -20,8 +20,9 @@ from vrw.text import is_valid_syllable, strip_diacritics
 
 DOMAINS = ["y_te", "tai_chinh", "kinh_te", "sales", "phap_ly", "cskh", "telecom", "chung"]
 EXCLUDED_SOURCES = {"csconda", "visfd", "uts_bank", "viocd"}  # noisy-only: contain misspellings
-MAX_TFIDF = 600
+MAX_TFIDF = 300
 MAX_VARIANTS = 6
+MINING_POOL = {"sales": "sales/ecom_ner"}  # product titles are cleaner than generated descriptions
 TEXT_CAP = 40000  # docs sampled per domain for mining
 
 
@@ -222,11 +223,20 @@ def _edit1(tok: str, rng: random.Random) -> list[str]:
     return outs
 
 
-def make_variants(term: str, seed: int = 42) -> list[str]:
+@dataclass
+class Known:
+    """Words/phrases a variant must not collide with (a variant that is a real word is not an error)."""
+    terms: set = field(default_factory=set)       # lowercase terms + candidates of all domains
+    syllables: set = field(default_factory=set)   # common syllables/tokens in clean data (count >= 50)
+    phrases: Counter = field(default_factory=Counter)  # occurrence counts of multi-token variant phrases
+
+
+def _all_variants(term: str, seed: int = 42) -> list[str]:
+    """Ordered candidate variants (unfiltered, uncapped), all different from the term."""
     rng = random.Random(seed ^ zlib.crc32(term.encode("utf-8")))
     cands: list[str] = []
     stripped = strip_diacritics(term)
-    if stripped != term:
+    if stripped != term and len(term) > 3 and not term.isascii():
         cands.append(stripped)
     toks = term.split()
     latin_idx = [i for i, t in enumerate(toks) if len(t) >= 4 and t.isalpha() and _is_latin_token(t)]
@@ -237,20 +247,36 @@ def make_variants(term: str, seed: int = 42) -> list[str]:
         if is_valid_syllable(t):
             homo += [" ".join(toks[:i] + [h] + toks[i + 1:]) for h in _homophones(t)]
     rng.shuffle(homo)
-    cands += homo[:3]
+    cands += homo[:6]
     typo = []
     for i, t in enumerate(toks):
         if t.isalpha() and not (is_valid_syllable(t) and len(t) < 5):
             typo += [" ".join(toks[:i] + [e] + toks[i + 1:]) for e in _edit1(t, rng)]
     rng.shuffle(typo)
-    cands += typo[:2]
+    cands += typo[:4]
     seen, out = {term, term.lower()}, []
     for c in cands:
         if c.strip() and c not in seen and c.lower() not in seen:
             seen.add(c)
             seen.add(c.lower())
             out.append(c)
-    return out[:MAX_VARIANTS]
+    return out
+
+
+def _is_known_variant(v: str, term: str, known: Known) -> bool:
+    toks = tuple(v.lower().split())
+    if " ".join(toks) in known.terms:
+        return True
+    if len(toks) == 1:
+        return len(term.split()) == 1 and toks[0] in known.syllables or toks[0] in known.terms
+    return known.phrases.get(toks, 0) >= 3
+
+
+def make_variants(term: str, seed: int = 42, known: Known | None = None) -> list[str]:
+    vs = _all_variants(term, seed)
+    if known is not None:
+        vs = [v for v in vs if not _is_known_variant(v, term, known)]
+    return vs[:MAX_VARIANTS]
 
 
 # ------------------------------------------------------------------ tsv
@@ -388,12 +414,47 @@ def _doc_ngrams(text: str, n: int, allowed: set | None = None) -> set:
     return out
 
 
+BOUND = set("""dụng trị tra thao của và với so giữa các những này đó cho về là được bị có không đã sẽ đang rất hơn
+nhất cụ hôm đây vậy mấy nhiều ít nào gì sao thế lên xuống ra vào số cựu trên mức tính trừ nhóm cùng đưa khiến
+đạt ước siêu cực tương""".split())
+_BOUND_LAST_ONLY = {"tổng", "phải", "gây", "hành", "thành", "việc", "vụ", "tỷ", "nhân", "tăng", "giảm", "lệch", "dưỡng",
+                    "chống", "cao", "gần", "tình", "trú", "tìm", "hiện", "định"}
+_INNER_BAD = {"và", "hoặc", "của", "với", "cho", "trong", "khi", "để", "là", "thì", "mà", "bởi", "vì"}
+_BAD_INSIDE = [("bao", "nhiêu"), ("mấy",), ("so", "với"), ("giữa",), ("tp",), ("về",), ("chính", "hãng"),
+               ("cao", "cấp"), ("tiện", "lợi"), ("tương", "thích"), ("cảnh", "sát", "tìm"), ("cảnh", "sát", "phát"),
+               ("cảnh", "sát", "xác"), ("đẹp",), ("xinh",), ("hot",)]
+SURNAMES = set("nguyễn trần lê phạm hoàng huỳnh phan vũ võ đặng bùi đỗ hồ ngô dương lý trịnh đinh".split())
+_MIDDLE = set("văn thị hữu đức minh quang thanh ngọc xuân kim thu hồng anh công đình bá".split())
+PROVINCES = [p.split() for p in """hà nội|hồ chí minh|sài gòn|tp|hải phòng|đà nẵng|cần thơ|an giang|bà rịa|vũng tàu|bắc giang|
+bắc kạn|bạc liêu|bắc ninh|bến tre|bình định|bình dương|bình phước|bình thuận|cà mau|cao bằng|đắk lắk|đắk nông|
+điện biên|đồng nai|đồng tháp|gia lai|hà giang|hà nam|hà tĩnh|hải dương|hậu giang|hòa bình|hưng yên|khánh hòa|
+kiên giang|kon tum|lai châu|lâm đồng|lạng sơn|lào cai|long an|nam định|nghệ an|ninh bình|ninh thuận|phú thọ|
+phú yên|quảng bình|quảng nam|quảng ngãi|quảng ninh|quảng trị|sóc trăng|sơn la|tây ninh|thái bình|thái nguyên|
+thanh hóa|thừa thiên huế|tiền giang|trà vinh|tuyên quang|vĩnh long|vĩnh phúc|yên bái|huế|nha trang""".replace("\n", "").split("|")]
+
+
+def _contains(g: tuple, sub: list | tuple) -> bool:
+    n = len(sub)
+    return any(tuple(g[i:i + n]) == tuple(sub) for i in range(len(g) - n + 1))
+
+
 def _stop_phrase(g: tuple) -> bool:
-    return g[0] in STOP or g[-1] in STOP or all(t in STOP for t in g)
+    """True for phrases that are not clean terminology: stop/bound edges, names, places, generic quantifiers."""
+    if g[0] in STOP or g[-1] in STOP or all(t in STOP for t in g):
+        return True
+    if g[0] in BOUND or (g[-1] in BOUND or g[-1] in _BOUND_LAST_ONLY):
+        return True
+    if any(_contains(g, b) for b in _BAD_INSIDE) or any(t in _INNER_BAD for t in g[1:-1]):
+        return True
+    if any(t.isascii() and len(t) <= 3 and not is_valid_syllable(t) for t in g):
+        return True  # ticker-like codes
+    if g[0] in SURNAMES and len(g) >= 2 and g[1] in _MIDDLE:
+        return True
+    return any(_contains(g, pv) for pv in PROVINCES)
 
 
 def mine_candidates(domain_texts: list[str], general_texts: list[str], top_k: int = 2000,
-                    min_df: int = 5, max_n: int = 5) -> list[tuple[str, float]]:
+                    min_df: int = 5, max_n: int = 5, proper_filter: bool = True) -> list[tuple[str, float]]:
     """TF-IDF style ranking of 1-4 syllable n-grams: log(1+df_domain) * idf_general. Apriori-pruned
     (5-grams are only used to detect truncated fragments);
     shorter n-grams are dropped when a longer candidate covers >=70% of their occurrences."""
@@ -425,23 +486,49 @@ def mine_candidates(domain_texts: list[str], general_texts: list[str], top_k: in
     for t in general_texts:
         for n, gs in by_n.items():
             gdf.update(_doc_ngrams(t, n) & gs)
-    cand = {g: v for c in df.values() for g, v in c.items() if not _stop_phrase(g) and g[0] not in bound_l and g[-1] not in bound_r}  # n=5 only kills fragments
+    allc = {g: v for c in df.values() for g, v in c.items()}
+    cand = {g: v for g, v in allc.items() if not _stop_phrase(g) and g[0] not in bound_l and g[-1] not in bound_r}
     dead = set()
-    for g, v in cand.items():
+    for g, v in allc.items():  # n=5 and stop-edged phrases act only as fragment killers
         if len(g) > 1:
+            thr = 0.7 if not (g[0] in STOP or g[-1] in STOP) else 0.9
             for sub in (g[:-1], g[1:]):
-                if sub in cand and v >= 0.7 * cand[sub]:
+                if sub in cand and v >= thr * cand[sub]:
                     dead.add(sub)
     scored = []
     for g, v in cand.items():
         if g in dead or len(g) > 4:
+            continue
+        if ng and gdf.get(g, 0) / ng > (v / nd) / 5:  # must be >=5x more frequent in domain than in general
             continue
         idf = math.log((ng + 1) / (gdf.get(g, 0) + 1))
         s = math.log(1 + v) * idf
         if s > 0:
             scored.append((" ".join(g), s))
     scored.sort(key=lambda x: (-x[1], x[0]))
+    if proper_filter:
+        scored = _drop_proper_nouns(scored[: top_k * 3], domain_texts)
     return scored[:top_k]
+
+
+def _drop_proper_nouns(scored: list[tuple[str, float]], texts: list[str]) -> list[tuple[str, float]]:
+    """Drop phrases whose tokens are capitalised in >=60% of their mid-chunk occurrences (names, places)."""
+    cands = {tuple(t.split()): [0, 0] for t, _ in scored}  # [total, capitalised]
+    first: dict[str, set] = defaultdict(set)
+    for g in cands:
+        first[g[0]].add(len(g))
+    for text in texts:
+        for ch in _CHUNK_SPLIT.split(text):
+            raw = _WORD.findall(ch)
+            low = [w.lower() for w in raw]
+            for i in range(1, len(low)):
+                for n in first.get(low[i], ()):
+                    g = tuple(low[i:i + n])
+                    if g in cands:
+                        cands[g][0] += 1
+                        cands[g][1] += all(w[:1].isupper() for w in raw[i:i + n])
+    return [(t, sc) for t, sc in scored
+            if cands[tuple(t.split())][0] < 3 or cands[tuple(t.split())][1] < 0.6 * cands[tuple(t.split())][0]]
 
 
 def _passes_filters(term: str) -> bool:
@@ -464,44 +551,90 @@ def _collect_texts(clean_dir: str) -> dict[str, list[str]]:
             txt = r.text if r.kind == "clean" else r.tgt
             if not txt:
                 continue
-            d = r.domain
-            seen[d] += 1
-            if len(res[d]) < TEXT_CAP:
-                res[d].append(txt)
-            else:
-                j = rng.randrange(seen[d])
-                if j < TEXT_CAP:
-                    res[d][j] = txt
+            for d in (r.domain, f"{r.domain}/{r.source}"):  # per-source pools allow focused mining
+                seen[d] += 1
+                if len(res[d]) < TEXT_CAP:
+                    res[d].append(txt)
+                else:
+                    j = rng.randrange(seen[d])
+                    if j < TEXT_CAP:
+                        res[d][j] = txt
     return res
+
+
+def _scan_vocab(clean_dir: Path, phrases: set, min_syl: int = 50) -> tuple[set, Counter]:
+    """One pass over data/clean (non-noisy-only sources): common syllables + counts of given phrases."""
+    syl: Counter = Counter()
+    first: dict[str, set] = defaultdict(set)
+    for g in phrases:
+        first[g[0]].add(len(g))
+    pc: Counter = Counter()
+    for p in sorted(clean_dir.glob("*.jsonl")):
+        if p.stem in EXCLUDED_SOURCES:
+            continue
+        for r in read_jsonl(p):
+            txt = r.text if r.kind == "clean" else r.tgt
+            if not txt:
+                continue
+            for toks in _chunks(txt):
+                syl.update(toks)
+                if first:
+                    for i, t in enumerate(toks):
+                        for n in first.get(t, ()):
+                            g = tuple(toks[i:i + n])
+                            if g in phrases:
+                                pc[g] += 1
+    return {t for t, c in syl.items() if c >= min_syl}, pc
+
+
+def build_all(domains: list[str], clean_dir: Path, lexicon_dir: Path, seed: int = 42):
+    """-> ({domain: (terms, candidates)}, en_names). Stock-symbol English names go to en_names only."""
+    clean_dir, lexicon_dir = Path(clean_dir), Path(lexicon_dir)
+    texts = _collect_texts(str(clean_dir))
+    base: dict[str, list[tuple[str, str, str]]] = {}
+    cand_map: dict[str, list[tuple[str, float]]] = {}
+    en: list[tuple[str, str, str]] = []
+    for d in domains:
+        seen: set[str] = set()
+        rows: list[tuple[str, str, str]] = []
+
+        def add(t, g, src, rows=rows, seen=seen):
+            t = t.strip().replace("\t", " ").replace("|", " ")
+            if t and t.lower() not in seen:
+                seen.add(t.lower())
+                rows.append((t, g, src))
+
+        for t, g, src in lexicon_terms(d, clean_dir, lexicon_dir):
+            if src == "stock_symbols":
+                en.append((t, g, src))
+            else:
+                add(t, g, src)
+        cands: list[tuple[str, float]] = []
+        pool = MINING_POOL.get(d, d)
+        if d != "chung" and texts.get(pool):
+            cands = mine_candidates(texts[pool], texts.get("chung", []), proper_filter=d != "sales")
+            picked = 0
+            for t, _ in cands:
+                if picked >= MAX_TFIDF:
+                    break
+                if t.lower() not in seen and _passes_filters(t):
+                    add(t, "candidate", "tfidf")
+                    picked += 1
+        base[d], cand_map[d] = rows, cands
+    allrows = [r for rs in base.values() for r in rs] + en
+    known = Known(terms={t.lower() for t, _, _ in allrows} | {t for cs in cand_map.values() for t, _ in cs})
+    phrases = {tuple(v.lower().split()) for t, _, _ in allrows for v in _all_variants(t, seed)
+               if len(v.split()) >= 2}
+    known.syllables, known.phrases = _scan_vocab(clean_dir, phrases)
+    out = {d: ([Term(t, d, g, make_variants(t, seed, known), s) for t, g, s in base[d]], cand_map[d])
+           for d in domains}
+    en_terms = [Term(t, "tai_chinh", g, make_variants(t, seed, known), s) for t, g, s in en]
+    return out, en_terms
 
 
 def build_glossary_full(domain: str, clean_dir: Path, lexicon_dir: Path,
                         seed: int = 42) -> tuple[list[Term], list[tuple[str, float]]]:
-    clean_dir, lexicon_dir = Path(clean_dir), Path(lexicon_dir)
-    texts = _collect_texts(str(clean_dir))
-    terms: list[Term] = []
-    seen: set[str] = set()
-
-    def add(t: str, g: str, src: str):
-        t = t.strip().replace("\t", " ").replace("|", " ")
-        key = t.lower()
-        if t and key not in seen:
-            seen.add(key)
-            terms.append(Term(t, domain, g, make_variants(t, seed), src))
-
-    for t, g, src in lexicon_terms(domain, clean_dir, lexicon_dir):
-        add(t, g, src)
-    cands: list[tuple[str, float]] = []
-    if domain != "chung" and texts.get(domain):
-        cands = mine_candidates(texts[domain], texts.get("chung", []))
-        picked = 0
-        for t, _ in cands:
-            if picked >= MAX_TFIDF:
-                break
-            if t not in seen and _passes_filters(t):
-                add(t, "candidate", "tfidf")
-                picked += 1
-    return terms, cands
+    return build_all([domain], clean_dir, lexicon_dir, seed)[0][domain]
 
 
 def build_glossary(domain: str, clean_dir: Path, lexicon_dir: Path) -> list[Term]:
@@ -509,10 +642,15 @@ def build_glossary(domain: str, clean_dir: Path, lexicon_dir: Path) -> list[Term
 
 
 def run(clean_dir: str, lexicon_dir: str, out_dir: str, domains: list[str] | None = None) -> int:
-    for d in domains or DOMAINS:
-        terms, cands = build_glossary_full(d, Path(clean_dir), Path(lexicon_dir))
+    doms = domains or DOMAINS
+    res, en = build_all(doms, Path(clean_dir), Path(lexicon_dir))
+    for d in doms:
+        terms, cands = res[d]
         save_tsv(Path(out_dir) / f"{d}.tsv", terms)
         save_candidates(Path(out_dir) / f"{d}.candidates.tsv", cands)
         c = Counter(t.source for t in terms)
         print(f"{d}: {len(terms)} terms {dict(c)}; {len(cands)} candidates", flush=True)
+    if "tai_chinh" in doms:
+        save_tsv(Path(out_dir) / "tai_chinh.en_names.tsv", en)
+        print(f"tai_chinh.en_names: {len(en)} (not loaded by default)")
     return 0
