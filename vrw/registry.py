@@ -28,6 +28,7 @@ class DatasetSpec:
     gated: bool
     commercial_ok: bool
     url: str | None = None
+    sample_mode: str = "stream"  # "stream" (shuffle buffer) | "download" (uniform over all parquet shards)
 
 
 def is_commercial_ok(license: str) -> bool:
@@ -54,6 +55,9 @@ def load_registry(path: str | Path = "configs/datasets.yaml") -> dict[str, Datas
             raise ValueError(f"{name}: bad source {source}")
         if source == "hf" and not d.get("hf_id"):
             raise ValueError(f"{name}: hf source needs hf_id")
+        sample_mode = d.get("sample_mode", "stream")
+        if sample_mode not in ("stream", "download"):
+            raise ValueError(f"{name}: bad sample_mode {sample_mode}")
         lic = str(d["license"])
         out[name] = DatasetSpec(
             name=name,
@@ -70,5 +74,6 @@ def load_registry(path: str | Path = "configs/datasets.yaml") -> dict[str, Datas
             gated=bool(d.get("gated", False)),
             commercial_ok=is_commercial_ok(lic),
             url=d.get("url"),
+            sample_mode=sample_mode,
         )
     return out

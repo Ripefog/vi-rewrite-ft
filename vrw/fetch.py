@@ -83,6 +83,43 @@ def _project(rows, spec: DatasetSpec) -> list[dict]:
     return [{k: r[k] for k in keep if k in r} for r in rows]
 
 
+def _sample_parquet_files(paths: list[Path], columns: list[str], max_rows: int, seed: int) -> list[dict]:
+    """Uniform sample of max_rows rows over the concatenation of parquet files (row-index sampling)."""
+    import random
+
+    counts = [pq.ParquetFile(p).metadata.num_rows for p in paths]
+    total = sum(counts)
+    picks = sorted(random.Random(seed).sample(range(total), min(max_rows, total)))
+    out, start, j = [], 0, 0
+    for p, n in zip(paths, counts):
+        local = []
+        while j < len(picks) and picks[j] < start + n:
+            local.append(picks[j] - start)
+            j += 1
+        if local:
+            cols = [c for c in columns if c in pq.ParquetFile(p).schema_arrow.names]
+            out += pq.read_table(p, columns=cols).take(local).to_pylist()
+        start += n
+    return out
+
+
+def _download_sample(spec: DatasetSpec, split: str, token, seed: int, tmp: Path) -> list[dict]:
+    """Download every parquet shard of `split`, sample uniformly, delete the shards."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    files = [f for f in HfApi(token=token).list_repo_files(spec.hf_id, repo_type="dataset")
+             if f.endswith(".parquet")]
+    mine = [f for f in files if Path(f).name.startswith(split) or f"/{split}/" in f] or files
+    keep = list(dict.fromkeys(spec.columns.values()))
+    try:
+        check_disk(10)
+        paths = [Path(hf_hub_download(spec.hf_id, f, repo_type="dataset", token=token, cache_dir=str(tmp)))
+                 for f in sorted(mine)]
+        return _sample_parquet_files(paths, keep, spec.max_rows, seed)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _write(rows: list[dict], keep: list[str], dest: Path) -> int:
     if not rows or not any(rows[0]):
         raise ValueError(f"no registry columns {keep} found in data")
@@ -140,6 +177,10 @@ def fetch_dataset(spec: DatasetSpec, out_dir: Path, token: str | None, seed: int
             total = 0
             for config, split in _resolve(spec, token):
                 check_disk(10)
+                if spec.sample_mode == "download" and spec.max_rows:
+                    rows = _download_sample(spec, split, token, seed, out_dir / ".dl_tmp" / spec.name)
+                    total += _write(_project(rows, spec), keep, out / f"{config}__{split}.parquet")
+                    continue
                 it = _iter_rows(spec, config, split, token, seed, spec.max_rows)
                 if spec.max_rows:
                     it = islice(it, spec.max_rows)

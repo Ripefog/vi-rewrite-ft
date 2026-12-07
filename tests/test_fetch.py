@@ -77,3 +77,25 @@ def test_fetch_vsec_real(tmp_path):
     spec = load_registry()["vsec"]
     r = fetch_dataset(spec, tmp_path, fetch.load_token())
     assert r.status == "ok" and r.rows == 9341
+
+
+def test_sample_parquet_files_uniform_over_sorted_shards(tmp_path):
+    import pyarrow as pa
+
+    # label-sorted fake dataset in 2 shards (what streaming shuffle handles badly)
+    labels = [i // 500 for i in range(2000)]  # 4 labels, sorted
+    paths = []
+    for k, sl in enumerate((slice(0, 1000), slice(1000, 2000))):
+        p = tmp_path / f"train-0000{k}-of-00002.parquet"
+        pq.write_table(pa.table({"text": [f"t{i}" for i in range(2000)][sl], "label": labels[sl], "x": [0] * 1000}), p)
+        paths.append(p)
+    rows = fetch._sample_parquet_files(paths, ["text", "label"], 400, seed=42)
+    assert len(rows) == 400 and set(rows[0]) == {"text", "label"}
+    assert {r["label"] for r in rows} == {0, 1, 2, 3}
+    assert all(60 < sum(r["label"] == k for r in rows) < 140 for k in range(4))
+    assert rows == fetch._sample_parquet_files(paths, ["text", "label"], 400, seed=42)
+
+
+def test_registry_sample_mode():
+    reg = load_registry()
+    assert reg["namsyntax_news"].sample_mode == "download" and reg["bkai_news"].sample_mode == "stream"

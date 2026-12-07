@@ -91,14 +91,22 @@ def doc_rng(spec: DatasetSpec, doc_id: str) -> random.Random:
 
 def clean_doc_records(spec: DatasetSpec, doc_id: str, texts: list[tuple[str, dict]], domain: str,
                       kind: str = "clean", max_segs: int | None = MAX_SEGS_PER_DOC,
-                      normalize=normalize_text) -> Iterator[Record]:
-    """texts = [(raw_text, extra_meta)]; segments of all texts share doc_id, running seg index."""
+                      normalize=None, post=None) -> Iterator[Record]:
+    """texts = [(raw_text, extra_meta)]; segments of all texts share doc_id, running seg index.
+
+    normalize(raw, extra) -> str replaces normalize_text; post(unit) -> str is applied per segment
+    (empty result drops the segment).
+    """
     rng = doc_rng(spec, doc_id)
     k = 0
     for raw, extra in texts:
-        t = normalize(raw or "")
+        t = normalize(raw or "", extra) if normalize else normalize_text(raw or "")
         if not t:
             continue
         for u, gran in split_units(t, rng, max_segs):
+            if post:
+                u = post(u)
+                if not u:
+                    continue
             yield make(spec, doc_id, k, kind, domain, text=u, granularity=gran, **extra)
             k += 1

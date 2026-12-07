@@ -131,6 +131,7 @@ namsyntax_news:
     text: text
     label: label
   max_rows: 120000
+  sample_mode: download
   license: apache-2.0
   gated: false
 vi_healthcare:

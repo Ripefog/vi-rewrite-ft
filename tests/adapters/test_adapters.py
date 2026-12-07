@@ -170,7 +170,7 @@ def test_vi_healthcare(adapt):
     recs = adapt("vi_healthcare")
     check_common(recs, "vi_healthcare")
     urls = {r["url"] for r in fixture_rows("vi_healthcare")}
-    assert {r.meta["doc_id"] for r in recs} <= urls
+    assert {r.meta["doc_id"].split("#")[0] for r in recs} <= urls
     assert all(r.kind == "clean" and r.domain == "y_te" for r in recs)
 
 
@@ -212,3 +212,76 @@ def test_ecom_alpaca(adapt):
 def test_deterministic(adapt):
     a = [r.id for r in adapt("bkai_news")]
     assert a == [r.id for r in adapt("bkai_news")]
+
+
+def test_vi_healthcare_qa_rows_sharing_url_get_unique_ids(adapt):
+    url = "https://vnexpress.net/tu-van-x"
+    rows = [{"url": url, "title": f"Câu hỏi số {i} về bệnh gì vậy bác sĩ?", "content": f"Trả lời số {i} cho bạn nhé.",
+             "_split": "medical_qa"} for i in range(2)]
+    rows.append({"url": "https://www.vinmec.com/a", "title": "t", "content": "Nội dung bài viết thứ nhất khá dài.",
+                 "_split": "vinmec_article_content"})
+    recs = adapt("vi_healthcare", rows)
+    ids = [r.id for r in recs]
+    assert len(ids) == len(set(ids))
+    assert len({r.meta["doc_id"] for r in recs if r.meta["role"] in ("question", "answer")}) == 2
+    assert [r.meta["doc_id"] for r in recs if r.meta["role"] == "body"] == ["https://www.vinmec.com/a"]
+
+
+def test_ecom_ner_duplicate_rows(adapt):
+    row = fixture_rows("ecom_ner")[0]
+    other = {**row, "text": row["text"] + " mới"}
+    recs = adapt("ecom_ner", [row, dict(row), other])
+    ids = [r.id for r in recs]
+    assert len(ids) == len(set(ids)) == 2  # exact duplicate skipped, same-id-different-text kept uniquely
+
+
+def _one(adapt, name, q, a=None, role="question"):
+    recs = adapt(name, [{"question": q, "answer": a or "Bạn nên đi khám nhé."}])
+    return [r.text for r in recs if r.meta["role"] == role]
+
+
+def test_medical_boilerplate_answer_intros(adapt):
+    for ans in ("Để trả lời câu hỏi trên, bác sĩ xin giải đáp như sau:\nMàu da do melanin quyết định.",
+                "Chào bạn, Với câu hỏi “Da đen có sao không?”, bác sĩ giải đáp như sau: Màu da do melanin quyết định.",
+                "bác sĩ xin giải đáp như sau: Màu da do melanin quyết định."):
+        t = " ".join(_one(adapt, "hungnm_medqa", "Da đen có sao không?", ans, "answer"))
+        assert t.startswith("Màu da do melanin") and "giải đáp" not in t and "Chào" not in t
+
+
+def test_medical_credit_headers_removed(adapt):
+    q = _one(adapt, "dqdung_medqa", "Em đau bụng mấy ngày nay. Em cảm ơn bác sĩ. Nguyễn Thị Hương Mai(1994) Trả lời "
+             "Được giải đáp bởiBác sĩ Lê Thu Phương- Khoa Nhi, Bệnh viện Đa khoa Quốc tế Vinmec Hải Phòng.")
+    assert q == ["Em đau bụng mấy ngày nay."]
+    a = _one(adapt, "hungnm_medqa", "Hỏi gì đó?", "Bạn nên theo dõi thêm.\nĐược giải đáp bởi Ths. Bs Nguyễn Thành Long - Chuyên gia", "answer")
+    assert a == ["Bạn nên theo dõi thêm."]
+
+
+def test_vinmec_credit_removed(adapt):
+    rows = [{"url": "u1", "title": "t", "_split": "vinmec_article_content",
+             "content": "Bài viết được tư vấn chuyên môn bởi Bác sĩ Nguyễn Văn Huy - Bác sĩ Hồi sức cấp cứu -\nKhoa Hồi sức - "
+                        "Bệnh viện Đa khoa Quốc tế Vinmec Hạ Long\n.\nMáy thở đem lại nhiều lợi ích quan trọng."},
+            {"url": "u2", "title": "t", "_split": "vinmec_article_content",
+             "content": "Nội dung video được tư vấn chuyên môn bởi Bác sĩ Lê Hồng, Bệnh viện ĐKQT Vinmec Times City\nDưa hấu rất tốt."}]
+    texts = [r.text for r in adapt("vi_healthcare", rows)]
+    assert texts == ["Máy thở đem lại nhiều lợi ích quan trọng.", "Dưa hấu rất tốt."]
+    vh = adapt("vihealthcorpus", [{"content": "Bài viết được tư vấn chuyên môn bởi ThS.BS Vũ Tấn Phúc - Khoa Nội, Bệnh viện Đa khoa Quốc tế Vinmec Phú Quốc. Viêm gan B là bệnh truyền nhiễm."}])
+    assert [r.text for r in vh] == ["Viêm gan B là bệnh truyền nhiễm."]
+
+
+def test_medical_greetings(adapt):
+    for g, rest in (("Chào cô!", "Cô nên đi khám sớm."), ("Chào anh,", "Anh nên đi khám sớm."),
+                    ("Chào em\n", "Em nên đi khám sớm."), ("Xin chào bác sĩ,", "Em bị đau đầu.")):
+        assert _one(adapt, "hungnm_medqa", "x y z?", f"{g} {rest}", "answer") == [rest]
+    assert _one(adapt, "hungnm_medqa", "x y z?", "Chào bạn bè thân mến, hôm nay trời đẹp.", "answer")[0].startswith("Chào bạn bè")
+    assert _one(adapt, "hungnm_medqa", "chào em, em bị đau đầu", "ok nhé.")[0] == "Em bị đau đầu"
+
+
+def test_medical_question_signoff(adapt):
+    assert _one(adapt, "dqdung_medqa", "Em bị đau bụng có sao không? Cảm ơn bác sĩ.") == ["Em bị đau bụng có sao không?"]
+    assert _one(adapt, "dqdung_medqa", "Em bị đau bụng có sao không? Em cảm ơn.") == ["Em bị đau bụng có sao không?"]
+    # sign-off kept in answers
+    assert "cảm ơn" in _one(adapt, "dqdung_medqa", "Hỏi gì đó nhỉ?", "Bạn nên nghỉ. Cảm ơn bạn đã hỏi.", "answer")[0].lower()
+
+
+def test_medical_capitalises_segment_start(adapt):
+    assert _one(adapt, "dqdung_medqa", "em bị đau bụng có sao không?") == ["Em bị đau bụng có sao không?"]
