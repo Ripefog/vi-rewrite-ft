@@ -8,3 +8,4 @@ ext/
 *.egg-info/
 __pycache__/
 .pytest_cache/
+unsloth_compiled_cache/
