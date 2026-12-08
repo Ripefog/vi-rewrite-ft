@@ -37,3 +37,9 @@ def test_names_and_sentence_start():
     kinds = {t.text: t.kind for t in toks if t.kind not in ("space", "punct")}
     assert kinds["Minh"] == "name" and kinds["Lan"] == "word" and kinds["Sau"] == "word"
     assert kinds["Anh"] == "word"
+
+
+def test_bare_domains_are_url():
+    k = _kinds("Mua trên Shopee.vn hoặc đọc VnExpress.net, ở TP.HCM")
+    assert k["Shopee.vn"] == "url" and k["VnExpress.net"] == "url"
+    assert "TP.HCM" not in k and k["TP"] == "latin" and k["HCM"] == "latin"

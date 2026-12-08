@@ -60,11 +60,11 @@ def test_tone_confusion_composes_with_vowel_marks():
     for w in ("một", "hiện", "việc", "được", "lộ"):
         for o in _run(ops.tone_confusion, w):
             assert not any(unicodedata.combining(c) for c in o), (w, o)
-    assert "mốt" in _run(ops.tone_confusion, "một", seeds=range(500))
+    assert "đốc" in _run(ops.tone_confusion, "độc", seeds=range(500))
 
 
 def test_names_not_edited_by_word_ops():
-    text = "Hôm qua anh Nguyễn Thái Hưng ở Hà Nội"
+    text = "Hôm qua anh Nguyễn Thái Hưng ở Hà Nội."
     for op in (ops.tone_confusion, ops.dialect_swap, ops.drop_diacritics_word, ops.keyboard_typo, ops.telex_leak):
         for o in _run(op, text, seeds=range(50)):
             assert "Nguyễn Thái Hưng" in o and "Hà Nội" in o, (op.__name__, o)
@@ -85,3 +85,47 @@ def test_term_corrupt_case_and_plausible():
             for s in range(100)}
     assert "Mua gọn kính và trị dị ứng" in outs
     assert not any("giị" in o or "di ung" in o or "Kíh" in o or "Kính" in o for o in outs), outs
+
+
+def test_tone_class_shares_per_edit():
+    # few hỏi/ngã syllables among many sắc/nặng ones: hỏi<->ngã must still be ~85% of edits
+    text = "Tôi thấy họ học tốt, mặc áo đẹp, đọc sách và hiểu rõ"
+    cls = {"hn": 0, "sn": 0}
+    for s in range(400):
+        o = detok(ops.tone_confusion(tokenize(text), random.Random(s)))
+        changed = [b for a, b in zip(text.split(), o.split()) if a != b]
+        if changed:
+            cls["hn" if any(c in unicodedata.normalize("NFD", changed[0]) for c in "\u0309\u0303") else "sn"] += 1
+    assert cls["hn"] / sum(cls.values()) >= 0.8, cls
+
+
+def test_no_huyen_nga_no_function_word_sac_nang_no_iy():
+    for w in ("là", "và", "đồ", "có", "một", "các", "bị"):
+        assert _run(ops.tone_confusion, w) == {w}, w
+    assert _run(ops.dialect_swap, "lý") <= {"lý", "ný"}
+    assert "lí" not in _run(ops.dialect_swap, "kỹ thuật lý do")
+
+
+def test_dialect_swap_not_dominated_by_frequent_word():
+    from collections import Counter
+    c = Counter()
+    text = "Đây là nơi người dân sống lâu năm và làm nghề nông"
+    for s in range(1000):
+        o = detok(ops.dialect_swap(tokenize(text), random.Random(s)))
+        c.update(a for a, b in zip(text.split(), o.split()) if a != b)
+    assert c["là"] / sum(c.values()) < 0.15, c.most_common(5)
+
+
+def test_lower_strip_punct_keeps_abbreviations_and_domains():
+    t = detok(ops.lower_strip_punct(tokenize("Mua ở Shopee.vn, đọc VnExpress.net tại TP.HCM. Công ty ABC Co.,Ltd."),
+                                    random.Random(0)))
+    assert t == "mua ở Shopee.vn đọc VnExpress.net tại TP.HCM công ty ABC Co.,Ltd", t
+
+
+def test_title_case_product_title_editable():
+    text = "Nồi Chiên Không Dầu Philips HD9280 Hàng Chính Hãng Bảo Hành Toàn Quốc"
+    edited = set()
+    for s in range(100):
+        o = detok(ops.dialect_swap(tokenize(text), random.Random(s)))
+        edited.update(i for i, (a, b) in enumerate(zip(text.split(), o.split())) if a != b)
+    assert edited - {0}

@@ -37,6 +37,7 @@ _TRAIL = r"""(?=[.,;:!?)\]}"'”’…]*(?:\s|$))"""
 _PIECE_RE = re.compile(
     rf"(?P<url>(?:https?://|www\.)\S+?{_TRAIL})"
     rf"|(?P<email>[\w.+-]+@[\w-]+(?:\.[\w-]+)+{_TRAIL})"
+    r"|(?P<domain>[\w-]+(?:\.[\w-]+)*\.(?:vn|com|net|org|edu|gov|io|info|biz)(?![\w-]|\.[\w-]))"
     r"|(?P<phone>(?<![\w.,])(?:\+84|0)\d{2,3}(?:[ .-]?\d{3}){2}\d?(?![\w]|[.,]\d))"
     r"|(?P<number>\d\w*(?:[.,:/]\d\w*)*)"
     r"|(?P<word>\w+)"
@@ -69,6 +70,8 @@ def _pieces(text: str) -> list[tuple[str, str]]:
     for m in _PIECE_RE.finditer(text):
         kind = m.lastgroup
         s = m.group(0)
+        if kind == "domain":  # bare domain (Shopee.vn, VnExpress.net) is a url span
+            kind = "url"
         if kind == "word":
             kind = word_kind(s)
         out.append((s, kind))
@@ -129,7 +132,23 @@ def tokenize(text: str, index: TermIndex | None = None) -> list[Token]:
             kind = "name"
         out.append(Token(s, kind in PROTECTED_KINDS, kind))
         i += 1
+    # share over plain words plus the words inside glossary terms ("Hộp Cơm Điện 2 Tầng Mocato")
+    words = [w for t in out if t.kind in ("word", "name", "term") for w in t.text.split()
+             if t.kind != "term" or word_kind(w) == "word"]
+    last = next((t for t in reversed(out) if t.kind != "space"), None)
+    ends_sentence = last is not None and last.kind == "punct" and last.text in ".!?…"
+    if len(words) >= 3 and not ends_sentence \
+            and sum(w[0].isupper() for w in words) >= TITLE_CASE_SHARE * len(words):
+        # Title-Case unit (product title "Nồi Chiên Không Dầu ... Hàng Chính Hãng"): capitals carry
+        # no name signal here, so these are ordinary words (brands are latin / glossary terms).
+        # Units ending in . ! ? are prose (name-heavy news sentences keep their names protected).
+        for t in out:
+            if t.kind == "name":
+                t.kind = "word"
     return out
+
+
+TITLE_CASE_SHARE = 0.6
 
 
 _OPENERS = set('.!?…:;"“‘\'(-–—•*[')

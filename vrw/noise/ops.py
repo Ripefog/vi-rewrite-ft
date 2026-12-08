@@ -17,7 +17,7 @@ from collections import Counter
 from pathlib import Path
 from random import Random
 
-from vrw.noise.protect import Token, word_kind
+from vrw.noise.protect import PROTECTED_KINDS, Token, word_kind
 from vrw.text import is_valid_syllable, strip_diacritics
 
 NFC = functools.partial(unicodedata.normalize, "NFC")
@@ -27,13 +27,28 @@ HUYEN, SAC, HOI, NGA, NANG = "̀", "́", "̉", "̃", "̣"
 TONE_CHARS = (HUYEN, SAC, HOI, NGA, NANG)
 
 
-def _load_attested() -> frozenset[str]:
+def _load_freq() -> dict[str, int]:
     p = Path(__file__).with_name("syllables.tsv")
-    return frozenset(line.split("\t", 1)[0] for line in p.read_text(encoding="utf-8").splitlines()
-                     if line and not line.startswith("#"))
+    out = {}
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            w, n = line.split("\t")
+            out[w] = int(n)
+    return out
 
 
-ATTESTED = _load_attested()  # real syllables seen >= 10x in the clean corpus
+FREQ = _load_freq()  # syllable -> count in a 240k-doc sample of data/clean (count >= 10)
+ATTESTED = frozenset(FREQ)  # real syllables
+FREQ_DAMP_C = 3000  # words more frequent than this are picked less often (see _freq_damp)
+FREQ_DAMP_EXP = 0.8
+
+
+def _freq_damp(w: str) -> float:
+    """Source-word damping so ubiquitous words (là, và, có) do not dominate an op's edits:
+    weight x (C / count)^0.8 for count > C (là: ~0.05). Each word's selection rate in the sentences
+    that contain it stays near-uniform, but no single word dominates the op's total edits."""
+    n = FREQ.get(w, 0)
+    return 1.0 if n <= FREQ_DAMP_C else (FREQ_DAMP_C / n) ** FREQ_DAMP_EXP
 
 
 # ----------------------------------------------------------------- helpers
@@ -123,10 +138,17 @@ def drop_diacritics_all(tokens: list[Token], rng: Random, **_) -> list[Token]:
 
 
 # ----------------------------------------------------------------- tone confusion
-# (to, weight): hỏi<->ngã dominates; sắc<->nặng and huyền<->ngã are rarer.
-_TONE_SWAPS = {HOI: ((NGA, 1.0),), NGA: ((HOI, 1.0), (HUYEN, 0.05)), SAC: ((NANG, 0.08),),
-               NANG: ((SAC, 0.08),), HUYEN: ((NGA, 0.05),)}
 NONWORD_W = 0.3  # weight factor for a valid-but-unattested outcome (sẵn -> sẳn is a classic error)
+# tone classes, chosen PER EDIT (not per candidate, since hỏi/ngã syllables are rarer than sắc/nặng):
+# hỏi<->ngã is the dominant Vietnamese tone error; sắc<->nặng is occasional; huyền<->ngã is not a
+# real typing/LLM error and is not generated.
+TONE_CLASS_P = {"hoi_nga": 0.85, "sac_nang": 0.15}
+# sắc<->nặng on ubiquitous function words (có->cọ, một->mốt, các->cạc) is atypical and creates
+# real-word ambiguity; they never take this class.
+SAC_NANG_STOP = frozenset("""
+là và có của một các được cho không người này đã với những để trong khi đến từ theo cũng nhiều
+đó thì bị nếu số việc lại đi như mới vụ tại hiện bộ biết sau cách mọi rất tới hết thấy đây ấy
+""".split())
 
 
 def _set_tone(d: str, tone: str, new_tone: str) -> str:
@@ -142,26 +164,47 @@ def _set_tone(d: str, tone: str, new_tone: str) -> str:
 
 
 @functools.lru_cache(maxsize=100_000)
-def _tone_cands(w: str):
+def _tone_class_cands(w: str, cls: str):
     if not is_valid_syllable(w):
         return ()
     d = NFD(w)
     tone = next((c for c in d if c in TONE_CHARS), "")
-    out = []
-    for new_tone, wt in _TONE_SWAPS.get(tone, ()):
-        new = _set_tone(d, tone, new_tone)
-        if not is_valid_syllable(new):
-            continue
-        if new in ATTESTED:
-            out.append((new, wt))
-        elif {tone, new_tone} == {HOI, NGA}:  # only hỏi/ngã errors commonly yield non-words
-            out.append((new, wt * NONWORD_W))
-    return tuple(out)
+    pair = {HOI: NGA, NGA: HOI} if cls == "hoi_nga" else {SAC: NANG, NANG: SAC}
+    if tone not in pair or (cls == "sac_nang" and w in SAC_NANG_STOP):
+        return ()
+    new = _set_tone(d, tone, pair[tone])
+    if not is_valid_syllable(new):
+        return ()
+    if new in ATTESTED:
+        return ((new, _freq_damp(w)),)
+    if cls == "hoi_nga":  # only hỏi/ngã errors commonly yield non-words (sẵn -> sẳn)
+        return ((new, NONWORD_W * _freq_damp(w)),)
+    return ()
+
+
+def _tone_hn(w: str):
+    return _tone_class_cands(w, "hoi_nga")
+
+
+def _tone_sn(w: str):
+    return _tone_class_cands(w, "sac_nang")
+
+
+def _tone_cands(w: str):
+    """All tone candidates of a word (used to synthesize term variants)."""
+    return _tone_hn(w) + tuple((n, wt * 0.2) for n, wt in _tone_sn(w))
 
 
 def tone_confusion(tokens: list[Token], rng: Random, **_) -> list[Token]:
-    """Swap the tone mark of one syllable (hỏi<->ngã most likely; sắc<->nặng, huyền<->ngã)."""
-    return _weighted_word_edit(tokens, rng, _tone_cands)
+    """Swap the tone of one syllable. The class is drawn per edit (hỏi<->ngã 0.85, sắc<->nặng
+    0.15; sắc/nặng falls back to hỏi/ngã, never the reverse), then a word with that class is
+    picked (frequency-damped)."""
+    if rng.random() < TONE_CLASS_P["hoi_nga"]:
+        # no fallback to sắc/nặng: that would inflate its share in hỏi/ngã-poor sentences; the
+        # injector then drops this op for the sentence and renormalizes the other ops
+        return _weighted_word_edit(tokens, rng, _tone_hn)
+    new = _weighted_word_edit(tokens, rng, _tone_sn)
+    return new if new is not tokens else _weighted_word_edit(tokens, rng, _tone_hn)
 
 
 # ----------------------------------------------------------------- dialect swap
@@ -204,23 +247,22 @@ def _dialect_cands(w: str):
     for old_c, new_c, wt in _CODA_SWAPS:  # "-nh"/"-ch" end in h, so they never match n / c
         if d.endswith(old_c) and not (old_c == "n" and d.endswith("ng")):
             out.append((NFC(d[: -len(old_c)] + new_c), wt))
-    nucleus = NFC(_split_tone(rest)[0])
-    if on and on not in ("gi", "qu") and nucleus in ("i", "y"):  # lý <-> lí, kỹ <-> kĩ
-        out.append((NFC(on + rest.translate(str.maketrans("iy", "yi"))), 0.05))
+    # i<->y (lý/lí) is NOT generated: both spellings are accepted (R32).
     res = []
+    damp = _freq_damp(w)
     for k, (n, wt) in enumerate(out):
         if n == w or not is_valid_syllable(n):
             continue
         if n in ATTESTED:
-            res.append((n, wt))
+            res.append((n, wt * damp))
         elif k < n_onset:  # onset confusions (nàm, xống) are common even as non-words
-            res.append((n, wt * NONWORD_W))
+            res.append((n, wt * NONWORD_W * damp))
     return tuple(res)
 
 
 def dialect_swap(tokens: list[Token], rng: Random, **_) -> list[Token]:
     """Regional spelling confusion on one syllable, only where the result is a valid syllable:
-    onset l<->n, s<->x, tr<->ch, d<->gi<->r; coda n<->ng, c<->t; rhyme i<->y (lý/lí)."""
+    onset l<->n, s<->x, tr<->ch, d<->gi<->r; coda n<->ng, c<->t. Frequency-damped by source word."""
     return _weighted_word_edit(tokens, rng, _dialect_cands)
 
 
@@ -518,6 +560,22 @@ def space_error(tokens: list[Token], rng: Random, merge: float = 0.6, split: flo
 STRIP_PUNCT = set('.,!?;:…"“”‘’\'()[]{}«»')
 
 
+def _glued_to_protected(tokens: list[Token], k: int) -> bool:
+    """Punctuation glued (no space) on both sides, inside a chain of punctuation, to tokens of
+    which at least one is protected (latin/code/...) or ALL-CAPS."""
+    def neighbour(step):
+        j = k + step
+        while 0 <= j < len(tokens) and tokens[j].kind == "punct":
+            j += step
+        if not 0 <= j < len(tokens) or tokens[j].kind == "space":
+            return None
+        return tokens[j]
+    a, b = neighbour(-1), neighbour(1)
+    if a is None or b is None:
+        return False
+    return any(x.kind in PROTECTED_KINDS or (len(x.text) > 1 and x.text.isupper()) for x in (a, b))
+
+
 def lower_strip_punct(tokens: list[Token], rng: Random, **_) -> list[Token]:
     """ASR-style: lowercase words and drop sentence punctuation; newlines are kept.
 
@@ -527,13 +585,18 @@ def lower_strip_punct(tokens: list[Token], rng: Random, **_) -> list[Token]:
     """
     out: list[Token] = []
     for k, t in enumerate(tokens):
+        if t.kind == "punct" and t.text in STRIP_PUNCT and _glued_to_protected(tokens, k):
+            out.append(t)  # TP.HCM, Co.,Ltd, W32.Dashfer stay intact
+            continue
         if (t.kind == "punct" and t.text in STRIP_PUNCT) or (t.kind == "noised" and t.text.strip() in STRIP_PUNCT):
             # "đầu...Vì" -> "đầu vì": dropping glued punctuation must not glue the words
             if out and out[-1].kind != "space" and k + 1 < len(tokens) and tokens[k + 1].kind != "space" \
                     and not (tokens[k + 1].kind == "punct" and tokens[k + 1].text in STRIP_PUNCT):
                 out.append(Token(" ", False, "space"))
             continue
-        if t.kind in ("word", "name", "noised"):
+        if t.kind in ("word", "name", "noised") and not any(
+                0 <= j < len(tokens) and tokens[j].kind == "punct" and _glued_to_protected(tokens, j)
+                for j in (k - 1, k + 1)):  # "Co" in "Co.,Ltd" keeps its case
             t = Token(t.text.lower(), t.protected, t.kind, t.ref)
         elif t.kind == "term" and t.ref is not None and t.ref.term == t.ref.term.lower():
             t = Token(t.text.lower(), True, "term", t.ref)
@@ -551,7 +614,8 @@ def lower_strip_punct(tokens: list[Token], rng: Random, **_) -> list[Token]:
 
 # ----------------------------------------------------------------- glossary terms
 @functools.lru_cache(maxsize=50_000)
-def _plausible_variants(term: str, variants: tuple[str, ...], phonetic: bool = False) -> tuple[str, ...]:
+def _plausible_variants(term: str, variants: tuple[str, ...], phonetic: bool = False
+                        ) -> tuple[tuple[str, float], ...]:
     """Variants a fluent writer / LLM / ASR could produce.
 
     Glossary variants qualify when every word that differs from the term is a real (attested)
@@ -560,6 +624,9 @@ def _plausible_variants(term: str, variants: tuple[str, ...], phonetic: bool = F
     Vietnamized spelling made of valid syllables (eSIM -> ê xim). Added to them: one-word tone / dialect variants
     synthesized with the same rules as tone_confusion / dialect_swap (tuyến giáp -> tuyến ráp),
     so terms whose glossary variants are all junk can still be corrupted plausibly.
+    Returns (variant, weight): glossary variants 1.0; synthesized ones carry the op's own
+    candidate weight (hỏi/ngã up to 1.0, dialect <= 0.2, sắc/nặng <= 0.016, non-words x0.3),
+    so "Bộ"->"Bố" or "doanh"->"roanh" stay rare.
     """
     tw = set(term.lower().split())
     stripped = strip_diacritics(term)
@@ -571,17 +638,21 @@ def _plausible_variants(term: str, variants: tuple[str, ...], phonetic: bool = F
         if not diff or any(strip_diacritics(x).startswith("gii") for x in diff):
             continue
         if all(x in ATTESTED for x in diff):
-            out.append(v)
+            out.append((v, 1.0))
         elif phonetic and any(word_kind(x) == "latin" for x in term.split()) \
                 and all(is_valid_syllable(x) for x in diff):
-            out.append(v)
+            out.append((v, 1.0))
     words = term.split(" ")
     for i, w in enumerate(words):
         if word_kind(w) != "word":
             continue  # never vietnamize brand/latin parts here
-        for new, _ in _tone_cands(w.lower()) + _dialect_cands(w.lower()):
-            out.append(" ".join(words[:i] + [_recase(new, _case(w))] + words[i + 1:]))
-    return tuple(dict.fromkeys(v for v in out if v != term))
+        for new, wt in _tone_cands(w.lower()) + _dialect_cands(w.lower()):
+            out.append((" ".join(words[:i] + [_recase(new, _case(w))] + words[i + 1:]), wt))
+    best: dict[str, float] = {}
+    for v, wt in out:
+        if v != term:
+            best[v] = max(best.get(v, 0.0), wt)
+    return tuple(best.items())
 
 
 def _term_case(span: str, term: str, variant: str) -> str:
@@ -616,16 +687,17 @@ def term_corrupt(tokens: list[Token], rng: Random, plausible: bool = False, phon
     cands = []
     for i, t in enumerate(tokens):
         if t.kind == "term" and t.ref is not None:
-            vs = tuple(t.ref.variants)
+            vs = tuple((v, 1.0) for v in t.ref.variants)
             if plausible:
-                vs = _plausible_variants(t.ref.term, vs, phonetic)
+                vs = _plausible_variants(t.ref.term, tuple(t.ref.variants), phonetic)
             if vs:
                 cands.append((i, vs))
     if not cands:
         return tokens
     i, vs = rng.choice(cands)
     t = tokens[i]
-    return _replace(tokens, i, i + 1, NFC(_term_case(t.text, t.ref.term, rng.choice(vs))))
+    v = rng.choices([x for x, _ in vs], [w for _, w in vs])[0]
+    return _replace(tokens, i, i + 1, NFC(_term_case(t.text, t.ref.term, v)))
 
 
 OPS = {f.__name__: f for f in (drop_diacritics_word, drop_diacritics_all, tone_confusion, telex_leak, vni_leak,

@@ -50,10 +50,13 @@ class NoiseInjector:
         self.index = {d: TermIndex(ts + (general if d != "chung" else [])) for d, ts in glossary.items()}
         self.default_index = TermIndex(general)
         if confusions:
-            self.tables = {("confusion", True): O.build_table(confusions, plausible=True),
-                           ("confusion", False): O.build_table(confusions),
-                           ("all", True): O.build_table(confusions, plausible=True),
-                           ("all", False): O.build_table(confusions)}
+            mined = {pl: O.build_table(confusions, plausible=pl) for pl in (True, False)}
+            # `all` (chat) = seed teencode/confusions + mined; `confusion` (llm) = mined only
+            self.tables = {("confusion", pl): mined[pl] for pl in (True, False)}
+            for pl in (True, False):
+                seed = O.SEED_TABLES["confusion" if pl else "all"]
+                self.tables[("all", pl)] = O.PhraseTable(
+                    {k: seed.get(k, ()) + mined[pl].get(k, ()) for k in set(seed) | set(mined[pl])})
         else:
             self.tables = {(k, pl): O.SEED_TABLES[k] for k in ("confusion", "all") for pl in (True, False)}
         self.tables[("teencode", False)] = self.tables[("teencode", True)] = O.SEED_TABLES["teencode"]

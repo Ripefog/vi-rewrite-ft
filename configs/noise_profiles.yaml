@@ -31,7 +31,7 @@ asr:
   always: [lower_strip_punct]
   ops:
     dialect_swap: {weight: 0.30}
-    space_error: {weight: 0.20, params: {merge: 1.0, split: 0.0, punct: 0.0}}
+    space_error: {weight: 0.05, params: {merge: 1.0, split: 0.0, punct: 0.0}}  # R31: .2 -> .05
     term_corrupt: {weight: 0.30, params: {plausible: true, phonetic: true}}
     tone_confusion: {weight: 0.20}
 nodiac:
