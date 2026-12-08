@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from vrw.record import Record, write_jsonl
+from vrw.record import Record, read_jsonl, write_jsonl
 from vrw.text import strip_diacritics
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -83,6 +83,13 @@ def clean_dir(tmp_path_factory):
                     meta["split"] = split
                 recs.append(Record(f"{src}:{split}:{i}", src, dom, "pair", src=g.noisy(tgt), tgt=tgt,
                                    license=lic, commercial_ok=ok, meta=meta))
+        if src == "vsec":  # a dev pair that leaks a test sentence: must be dropped from dev
+            leak = recs[0]
+            coung = list(read_jsonl(d / "coung21.jsonl"))
+            coung.append(Record("coung21:dev:leak", "coung21", "chung", "pair", src=leak.src, tgt=leak.tgt,
+                                license="mit", commercial_ok=True,
+                                meta={"doc_id": "coung21:dev:leak", "granularity": "segment", "split": "dev"}))
+            write_jsonl(d / "coung21.jsonl", coung)
         write_jsonl(d / f"{src}.jsonl", recs)
     return d
 

@@ -206,7 +206,8 @@ def build_sft(config: str, seed: int, commercial_only: bool, force_tests: bool, 
     frozen = None
     if list(out_dir.glob("test_*.jsonl")) and not force_tests:
         if not verify_test_hashes(out_dir):
-            print(f"frozen test sets in {out_dir} do not match test_hashes.txt; refusing to continue")
+            print(f"frozen test sets in {out_dir} are missing or do not match test_hashes.txt; "
+                  f"refusing to continue (restore them, or regenerate with --force-tests before any baseline)")
             return 1
         frozen = load_frozen_tests(out_dir)
         print(f"reusing {len(frozen)} frozen test sets from {out_dir}")

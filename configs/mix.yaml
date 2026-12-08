@@ -27,8 +27,9 @@ asr_sources: []
 domain_shares: {y_te: 8, tai_chinh: 7, kinh_te: 5, sales: 6, cskh: 5, telecom: 6, phap_ly: 4, chung: 2}
 
 # How many times one clean record may be noised for train (different seed/profile each time).
-# Addendum grants reuse only for tai_chinh; leftover quota is renormalized to other domains.
-max_reuse: {default: 1, tai_chinh: 5}
+# R38: every domain may reuse a record twice (tai_chinh 5x); each reuse gets a new per-sample seed and
+# the next profile of a per-record weighted profile permutation. Leftover quota is renormalized.
+max_reuse: {default: 2, tai_chinh: 5}
 
 # Noise-profile mix for synthetic samples; null -> use `share` from noise_profiles.yaml.
 profiles: null

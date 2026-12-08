@@ -68,7 +68,7 @@ def test_synthetic_reuse_limits(splits):
            and not r.meta.get("paragraph_upsample")]  # R14 paragraph upsampling is extra reuse
     uses = Counter(r.meta["orig_id"] for r in syn)
     for r in syn:
-        assert uses[r.meta["orig_id"]] <= (5 if r.domain == "tai_chinh" else 1)
+        assert uses[r.meta["orig_id"]] <= (5 if r.domain == "tai_chinh" else 2)  # R38
     assert {r.meta["profile"] for r in syn} == {"llm", "chat", "asr", "nodiac"}
     assert len({r.id for r in splits["train"]}) == len(splits["train"])
     syn_all = [r for r in splits["train"] if r.meta["group"] == "synthetic_domain"]
@@ -178,6 +178,8 @@ def test_report_and_write(splits, built, tmp_path):
     assert rep["train"]["n"] == 1200
     assert set(rep["train"]["by_group"]) == set(GROUP_TARGETS)
     assert rep["renormalizations"]
+    syn_lines = [x for x in rep["renormalizations"] if x.startswith("synthetic ") and ":" in x]
+    assert syn_lines and all("planned" in x and "actual" in x for x in syn_lines if "nominal" in x)
     out = tmp_path / "sft"
     write_splits(splits, out, tmp_path / "reports", seed=42, info=built[1])
     assert (out / "train.jsonl").exists() and (out / "test_vsec.jsonl").exists()
@@ -226,3 +228,42 @@ def test_cli_build_sft_freezes_tests(clean_dir, glossary_dir, tmp_path):
     assert rows and all(r["commercial_ok"] for r in rows)
     test_docs = {json.loads(l)["meta"]["doc_id"] for p in out.glob("test_*.jsonl") for l in p.open()}
     assert not {r["meta"]["doc_id"] for r in rows} & test_docs
+
+
+def test_cli_refuses_when_hashes_missing(clean_dir, glossary_dir, splits, built, tmp_path, capsys):
+    import dataclasses
+
+    import yaml
+
+    from vrw.cli import main
+
+    out = tmp_path / "sft"
+    write_splits(splits, out, tmp_path / "reports", seed=42, info=built[1])
+    (out / "test_hashes.txt").unlink()
+    cfg = make_cfg(clean_dir, glossary_dir)
+    cfg.paths["reports"] = str(tmp_path / "reports")
+    conf = tmp_path / "mix.yaml"
+    conf.write_text(yaml.safe_dump({k: v for k, v in dataclasses.asdict(cfg).items() if k != "commercial_only"},
+                                   allow_unicode=True), encoding="utf-8")
+    assert main(["build-sft", "--config", str(conf), "--out", str(out)]) == 1
+    assert "test_hashes.txt" in capsys.readouterr().out
+
+
+def test_dev_decontaminated_against_tests(splits):
+    tests = [r for k, v in splits.items() if k.startswith("test_") for r in v]
+    chk = ContamChecker(tests, n=8)
+    assert not [r.id for r in splits["dev"] if chk.hit(r.src, r.tgt)]
+
+
+def test_reuse_uses_distinct_profiles(clean_dir, glossary_dir):
+    cfg = make_cfg(clean_dir, glossary_dir)
+    cfg.max_reuse = {"default": 2, "tai_chinh": 5}
+    sp = build_mix(cfg, seed=42)
+    syn = [r for r in sp["train"] if r.meta["group"] == "synthetic_domain" and not r.meta.get("paragraph_upsample")]
+    by = {}
+    for r in syn:
+        by.setdefault(r.meta["orig_id"], []).append(r.meta["profile"])
+    multi = [v for v in by.values() if len(v) > 1]
+    assert multi, "fixture should force reuse"
+    assert all(len(set(v)) == len(v) for v in multi if len(v) <= 4)
+    assert all(v <= (5 if r.domain == "tai_chinh" else 2) for r in syn for v in [len(by[r.meta["orig_id"]])])

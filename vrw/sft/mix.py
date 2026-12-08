@@ -323,9 +323,19 @@ class _Builder:
         return {"group": group, "orig_id": r.id, "doc_id": r.meta.get("doc_id", r.id),
                 "granularity": r.meta.get("granularity", "segment")}
 
+    def _profile_order(self, rid: str, tag: str) -> list[str]:
+        """Per-record weighted permutation of the profiles (draws without replacement in proportion
+        to the shares): reuse k of a record gets the k-th profile, so reuses differ in profile while
+        the first use is still distributed by the configured shares (R38)."""
+        rng = random.Random(sample_seed(self.seed, rid, tag, "profiles"))
+        keys = sorted(((rng.random() ** (1.0 / w), n) for n, w in zip(self.prof_names, self.prof_w) if w > 0),
+                      reverse=True)
+        return [n for _, n in keys]
+
     def noised(self, r: Record, tag: str, k: int = 0) -> Record | None:
         s = sample_seed(self.seed, r.id, tag, k)
-        profile = random.Random(s).choices(self.prof_names, self.prof_w)[0]
+        order = self._profile_order(r.id, tag)
+        profile = order[k % len(order)]
         ns = self.inj.inject(r.text, r.domain, profile, seed=s)
         if ns is None:
             self.info["drops"]["inject_none"] += 1
@@ -393,19 +403,35 @@ class _Builder:
                 n = ho.get("per_domain", {}).get(d, {}).get("test", ho["test_per_domain"])
                 tests[f"test_{d}"] = self.streams[d].take(n, lambda r: self.noised(r, "test"))
         # dev before test_identity: small domains (tai_chinh) must keep their dev share
+        # dev candidates are decontaminated against the tests (8-gram + full text) like train
+        test_chk = ContamChecker([r for v in tests.values() for r in v], self.cfg.decontam_ngram)
+
+        def dev_ok(r: Record) -> bool:
+            if not self.ok_license(r):
+                return False
+            if test_chk.hit(r.text):
+                self.info["drops"]["dev_decontam"] += 1
+                return False
+            return True
+
         id_share = self.info["group_shares"].get("identity", 0.0)
         dev: list[Record] = []
         for d in present:
             n = ho.get("per_domain", {}).get(d, {}).get("dev", ho["dev_per_domain"])
             n_id = round(n * id_share)
-            dev += self.streams[d].take(n_id, lambda r: self.identity(r, "dev_id"), self.ok_license)
-            dev += self.streams[d].take(n - n_id, lambda r: self.noised(r, "dev"), self.ok_license)
+            dev += self.streams[d].take(n_id, lambda r: self.identity(r, "dev_id"), dev_ok)
+            dev += self.streams[d].take(n - n_id, lambda r: self.noised(r, "dev"), dev_ok)
         if not self.frozen:
             w = self.domain_shares(present)
             got = fill(ho["test_identity"], w, {d: math.inf for d in w},
                        lambda d, n: self.streams[d].take(n, lambda r: self.identity(r, "test_id")))
             tests["test_identity"] = [r for d in w for r in got[d]]
         dev += [x for r in self.pools.pair_dev if self.ok_license(r) and (x := self.pair(r, "pair_dev"))]
+        # final pass against every test set (test_identity is carved after dev when not frozen)
+        test_chk = ContamChecker([r for v in tests.values() for r in v], self.cfg.decontam_ngram)
+        kept = [r for r in dev if not test_chk.hit(r.src, r.tgt)]
+        self.info["drops"]["dev_decontam"] += len(dev) - len(kept)
+        dev = kept
         held = frozen_docs | {doc for s in self.streams.values() for doc in s.used}
         self.info["holdout"] = {d: {"docs": len(set(r.meta["doc_id"] for r in clean[d])),
                                     "held_docs": len(s.used), "budget": s.budget}
@@ -497,13 +523,6 @@ class _Builder:
         x = waterfill(n_syn, shares, cap)
         i = waterfill(n_id, {d: max(x[d], 1e-9) for d in shares},
                       {d: len(pools[d]) - math.ceil(x[d] / reuse[d]) for d in shares})
-        for d in shares:
-            nominal = round(shares[d] * n_syn)
-            if x[d] < nominal:
-                self.info["renormalizations"].append(
-                    f"synthetic {d}: capacity {len(pools[d])} train records x reuse<= {reuse[d]} -> "
-                    f"{x[d]} synthetic + {i[d]} identity (nominal {nominal} synthetic); leftover "
-                    f"renormalized to other domains")
         ident = [x_ for d in shares for r in pools[d][:i[d]] if (x_ := self.identity(r, "id")) is not None]
         gens = {}
 
@@ -522,6 +541,18 @@ class _Builder:
                    lambda d, n: [s for _, s in zip(range(n), gens[d])], first=x)
         self._upsample_paragraphs(got, ident, pools, i, para_in_pairs)
         syn = [r for d in shares for r in got[d]]
+        for d in shares:
+            nominal = round(shares[d] * n_syn)
+            n_id_d = sum(r.domain == d for r in ident)
+            if x[d] < nominal:
+                self.info["renormalizations"].append(
+                    f"synthetic {d}: capacity-limited ({len(pools[d])} train records, reuse <= {reuse[d]}): "
+                    f"nominal {nominal} synthetic -> planned {x[d]} / actual {len(got[d])} synthetic, "
+                    f"planned {i[d]} / actual {n_id_d} identity; leftover renormalized to other domains")
+            elif len(got[d]) > nominal:
+                self.info["renormalizations"].append(
+                    f"synthetic {d}: receives leftover: nominal {nominal} synthetic -> planned {x[d]} / "
+                    f"actual {len(got[d])} synthetic, planned {i[d]} / actual {n_id_d} identity")
         self.info["synthetic_plan"] = {
             d: {"share_nominal": round(shares[d], 4), "pool": len(pools[d]), "reuse_max": reuse[d],
                 "planned": x[d], "synthetic": len(got[d]), "identity": sum(r.domain == d for r in ident)}
@@ -761,7 +792,10 @@ def load_frozen_tests(out: str | Path) -> dict[str, list[Record]]:
 
 def verify_test_hashes(out: str | Path) -> bool:
     """True iff every frozen test src still matches test_hashes.txt."""
-    want = Path(out, "test_hashes.txt").read_text(encoding="utf-8").splitlines()
+    p = Path(out, "test_hashes.txt")
+    if not p.exists():
+        return False
+    want = p.read_text(encoding="utf-8").splitlines()
     have = [f"{hashlib.sha256(r.src.encode()).hexdigest()}\t{n}\t{r.id}"
             for n, rs in load_frozen_tests(out).items() for r in rs]
     return sorted(want) == sorted(have)
