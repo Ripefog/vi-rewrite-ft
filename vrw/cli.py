@@ -1,4 +1,4 @@
-"""CLI: python -m vrw.cli fetch|adapt [--only a,b] | peek <name> -n N | clean | glossary | noise-demo"""
+"""CLI: python -m vrw.cli fetch|adapt [--only a,b] | peek <name> -n N | clean | glossary | noise-demo | confusions"""
 from __future__ import annotations
 
 import argparse
@@ -164,6 +164,36 @@ def noise_demo(clean_dir: str, glossary_dir: str, profiles: str, profile: str, n
     return 0
 
 
+# real-error pair sources for confusion mining (R34): excludes synthetic generators and test/dev sets
+CONFUSION_SOURCES = ["vilexnorm", "coung21", "teencode_216k", "votrongtinh_spell"]
+
+
+def confusions(clean_dir: str, sources: list[str], out: str, report: str, min_count: int, top: int) -> int:
+    from vrw.noise.confusions import mine_confusions, save_confusions
+    from vrw.record import read_jsonl
+
+    def pairs():
+        for name in sources:
+            n = 0
+            for r in read_jsonl(Path(clean_dir) / f"{name}.jsonl"):
+                if r.kind == "pair" and r.meta.get("split") not in ("test", "dev") and r.src and r.tgt:
+                    n += 1
+                    yield r.src, r.tgt
+            print(f"{name}: {n} train pairs", flush=True)
+
+    conf = mine_confusions(pairs(), min_count=min_count)
+    save_confusions(conf, out)
+    flat = sorted(((sum(c.values()), k, c) for k, c in conf.items()), reverse=True)
+    lines = [f"# Top {top} mined confusions ({len(conf)} keys, min_count={min_count})", "",
+             "| # | correct | noisy forms (count) | total |", "|--|--|--|--|"]
+    for i, (tot, k, c) in enumerate(flat[:top], 1):
+        lines.append(f"| {i} | {k} | {', '.join(f'{f} ({n})' for f, n in c.most_common(6))} | {tot} |")
+    Path(report).parent.mkdir(parents=True, exist_ok=True)
+    Path(report).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"{len(conf)} keys -> {out}; top {top} -> {report}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="vrw")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -198,7 +228,16 @@ def main(argv: list[str] | None = None) -> int:
     nd.add_argument("--clean", default="data/clean")
     nd.add_argument("--glossary", default="data/glossary")
     nd.add_argument("--profiles", default="configs/noise_profiles.yaml")
+    cf = sub.add_parser("confusions")
+    cf.add_argument("--clean", default="data/clean")
+    cf.add_argument("--sources", default=",".join(CONFUSION_SOURCES))
+    cf.add_argument("--out", default="data/pairs/confusions.json")
+    cf.add_argument("--report", default="data/reports/confusions_top.md")
+    cf.add_argument("--min-count", type=int, default=3)
+    cf.add_argument("--top", type=int, default=50)
     a = ap.parse_args(argv)
+    if a.cmd == "confusions":
+        return confusions(a.clean, [x for x in a.sources.split(",") if x], a.out, a.report, a.min_count, a.top)
     if a.cmd == "noise-demo":
         return noise_demo(a.clean, a.glossary, a.profiles, a.profile, a.n, a.seed, a.max_words)
     if a.cmd == "glossary":
