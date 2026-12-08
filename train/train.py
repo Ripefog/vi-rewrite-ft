@@ -63,10 +63,54 @@ class ThroughputCallback(TrainerCallback):
         logs["peak_reserved_gib"] = round(torch.cuda.max_memory_reserved() / (1 << 30), 2)
         el = time.time() - self.t0
         logs["elapsed_s"] = round(el, 1)
+        if "loss" in logs:  # steady-state step time / tokens per second since the previous train log
+            last = getattr(self, "_last", (0.0, 0, 0))
+            dt, ds, dtok = el - last[0], state.global_step - last[1], state.num_input_tokens_seen - last[2]
+            if ds > 0:
+                logs["s_per_step_window"] = round(dt / ds, 2)
+                logs["tok_per_s_window"] = round(dtok / dt, 1) if dt > 0 else None
+            self._last = (el, state.global_step, state.num_input_tokens_seen)
         logs["peak_rss_gib"] = round(self.peak_rss, 2)
         logs["min_ram_avail_gib"] = round(self.min_avail, 2)
         if state.num_input_tokens_seen:
             logs["tok_per_s"] = round(state.num_input_tokens_seen / el, 1)
+
+
+def gdn_status() -> dict:
+    """Which Gated DeltaNet kernels Unsloth's block compile actually routed to (Qwen4 linear-attention layers).
+
+    fla: Unsloth's opaque op passed its bit-exact self-check against fla's chunk_gated_delta_rule (else the
+    transformers torch reference is used); conv: zoo's Triton causal conv passed its self-check."""
+    out = {}
+    try:
+        from unsloth.models import _gdn_op as g
+        out["fla_chunk_op"] = bool(g._FLA) if g._FLA is not None else None
+        out["fla_varlen"] = bool(g._VARLEN[0])
+        out["triton_conv"] = {f"{k[0]}/{k[1]}": v for k, v in g._CONV_OK.items()}
+    except Exception as e:  # pragma: no cover - diagnostics only
+        out["gdn_op_error"] = repr(e)
+    try:
+        from unsloth.models import _block_compile as b
+        out["gdn_routed"] = b._GDN_OP[0]
+        out["gdn_stats"] = dict(getattr(b, "_GDN_STATS", {}))
+    except Exception as e:  # pragma: no cover
+        out["block_compile_error"] = repr(e)
+    return out
+
+
+def hybrid_packing_status():
+    try:
+        from unsloth.utils import packing as pk
+        return dict(pk.HYBRID_PACKING_STATS)
+    except Exception as e:  # pragma: no cover
+        return {"error": repr(e)}
+
+
+class GdnStatusCallback(TrainerCallback):
+    def on_step_end(self, args, state, control, **kw):
+        if state.global_step == 1:
+            print("[gdn]", json.dumps(gdn_status()), "[hybrid_packing]", json.dumps(hybrid_packing_status()),
+                  flush=True)
 
 
 def build_dataset_qwen4(rows, tokenizer, max_len):
@@ -101,6 +145,7 @@ def main():
     ap.add_argument("--steps", type=int, default=-1)
     ap.add_argument("--output_dir", default=None)
     ap.add_argument("--eval_max_samples", type=int, default=None)
+    ap.add_argument("--logging_steps", type=int, default=None)
     ap.add_argument("--resume", default=None, metavar="PATH|latest",
                     help="resume from a checkpoint dir, or 'latest' = newest checkpoint-* in output_dir")
     ap.add_argument("--allow_slow_4bit", action="store_true",
@@ -151,10 +196,13 @@ def main():
         tf32=False,
         gradient_checkpointing=bool(gc),
         gradient_checkpointing_kwargs={"use_reentrant": False},
-        packing=False,
+        # packing: TRL BFD packing of the pre-tokenized ids+labels into max_length rows (padding-free,
+        # per-document seq_lengths); Unsloth's hybrid packing self-probe decides whether the GDN/PLE kernels
+        # get document boundaries (else it keeps the padded path). Off unless the config enables it.
+        packing=bool(cfg.get("packing", False)),
         padding_free=False,
         dataset_text_field="text",
-        logging_steps=cfg.get("logging_steps", 10),
+        logging_steps=cli.logging_steps or cfg.get("logging_steps", 10),
         eval_strategy="steps",
         eval_steps=eval_steps,
         save_strategy="steps",
@@ -195,7 +243,8 @@ def main():
     (out_dir / "lora_modules.txt").write_text("\n".join(lora_mods) + "\n", encoding="utf-8")
 
     trainer = UnslothTrainer(model=model, args=args, train_dataset=train_ds, eval_dataset=eval_ds,
-                             processing_class=tokenizer, callbacks=[ThroughputCallback()])
+                             processing_class=tokenizer,
+                             callbacks=[ThroughputCallback()] + ([GdnStatusCallback()] if family == "qwen4" else []))
     if family != "qwen4" and cfg.get("train_on_responses_only", True):
         trainer = train_on_responses_only(trainer, instruction_part=INSTRUCTION_PART,
                                           response_part=RESPONSE_PART)
@@ -203,8 +252,16 @@ def main():
     ex = trainer.train_dataset[0]
     ids, labels = ex["input_ids"], ex["labels"]
     batch = trainer.data_collator([trainer.train_dataset[0]])
-    if batch["labels"][0].tolist() != list(labels):
+    got = batch["labels"].reshape(-1).tolist()[:len(labels)]
+    if not cfg.get("packing", False) and got != list(labels):
         raise RuntimeError("[check] collator changed the labels of example 0")
+    # packed rows: the collator may only mask more (document-boundary tokens), never supervise a masked token
+    if any(lab == -100 and g != -100 for lab, g in zip(labels, got)):
+        raise RuntimeError("[check] collator supervises a token the dataset masked")
+    if cfg.get("packing", False):
+        print(f"[check] packed row 0: {len(ids)} tokens, {len(ex.get('seq_lengths') or [])} documents; "
+              f"collator masks {sum(1 for lab, g in zip(labels, got) if lab != -100 and g == -100)} extra "
+              f"boundary tokens", flush=True)
     n_bos = sum(1 for i in ids[:3] if tokenizer.bos_token_id is not None and i == tokenizer.bos_token_id)
     print(f"[check] leading BOS tokens: {n_bos}")
     print("[check] rendered:", repr(tokenizer.decode(ids)))
@@ -234,6 +291,9 @@ def main():
         "best_checkpoint": trainer.state.best_model_checkpoint,
         "final_eval": final_eval,
         "family": family,
+        "gdn": gdn_status() if family == "qwen4" else None,
+        "packing": bool(cfg.get("packing", False)),
+        "hybrid_packing": hybrid_packing_status() if family == "qwen4" else None,
         "load_in_4bit": load_4bit,
         "offload_layers": cfg.get("offload_layers", 0),
         "trainable_params": trainable,

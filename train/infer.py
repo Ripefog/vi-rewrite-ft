@@ -152,6 +152,8 @@ class Predictor:
                 self.n_total += 1
                 res[i] = clean
             k = j
+        print(f"[progress] {self.n_total} done, {self.gen_tokens} gen tokens, {self.gen_time:.0f}s generate",
+              flush=True)
         return res
 
     def stats(self) -> dict:
