@@ -12,6 +12,7 @@ from vrw.text import normalize_text
 
 CHUNK = 64
 N_WORST = 50
+UNK = "<unk>"
 
 
 def _read(path: Path, limit: int | None) -> list[dict]:
@@ -49,7 +50,9 @@ def _load_glossary(glossary_dir):
 
 
 def evaluate_preds(rows: list[dict], glossary=None) -> tuple[dict, list[dict]]:
-    """rows: {test, id, domain, src, hyp, ref}. Returns ({test: {...metrics, n, by_domain}}, worst rows)."""
+    """rows: {test, id, domain, src, hyp, ref}. Returns ({test: {...metrics, n, n_skipped_unk, by_domain}}, worst).
+
+    Rows whose ref contains "<unk>" are skipped (R42); `n` counts scored rows only."""
     by_test: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         by_test[r["test"]].append(r)
@@ -59,9 +62,15 @@ def evaluate_preds(rows: list[dict], glossary=None) -> tuple[dict, list[dict]]:
                      glossary=glossary, domains=[r["domain"] for r in rs])
 
     result, worst = {}, []
-    for t, rs in by_test.items():
+    for t, rs_all in by_test.items():
+        # R42: refs with a literal "<unk>" (ASR transcripts) are unscorable -> excluded and counted.
+        rs = [r for r in rs_all if UNK not in r["ref"]]
+        if not rs:
+            result[t] = {"n": 0, "n_skipped_unk": len(rs_all), "by_domain": {}}
+            continue
         m = sc(rs)
         m["n"] = len(rs)
+        m["n_skipped_unk"] = len(rs_all) - len(rs)
         by_dom: dict[str, list[dict]] = defaultdict(list)
         for r in rs:
             by_dom[r["domain"]].append(r)

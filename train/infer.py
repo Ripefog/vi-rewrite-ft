@@ -47,10 +47,8 @@ class Predictor:
             from moe_fast import patch_moe
             print(f"[moe] grouped-GEMM experts patched in {patch_moe(self.model)} blocks", flush=True)
         if adapter:
-            # peft 0.18.1 imports a symbol removed in torchao 0.18 when torchao is installed (unsloth
-            # patches this at train time); we never use torchao-quantized weights, so disable that path.
-            import peft.tuners.lora.torchao as _pt
-            _pt.is_torchao_available = lambda: False
+            from common import disable_peft_torchao
+            disable_peft_torchao()
             from peft import PeftModel
             self.model = PeftModel.from_pretrained(self.model, adapter)
         self.model.eval()

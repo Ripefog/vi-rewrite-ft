@@ -1,6 +1,7 @@
 """LoRA SFT of MiniCPM5-15B-A2.5B with Unsloth (based on OpenBMB's train_unsloth.py recipe).
 
     python train/train.py --config configs/train_stage_a.yaml [--max_samples N] [--steps N] [--output_dir DIR]
+                          [--resume PATH|latest] [--allow_slow_4bit]
 
 Trains on the `messages` field of data/sft/*.jsonl, loss on assistant content only, non-thinking chat
 rendering (empty <think></think> block, identical to inference with enable_thinking=False).
@@ -16,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (DEFAULT_TARGET_REGEX, INSTRUCTION_PART, RESPONSE_PART, ROOT, count_trainable,  # noqa: E402
-                    load_config, read_jsonl, resolve_4bit)
+                    load_adapter_strict, load_config, read_jsonl, resolve_4bit)
 
 # Unsloth must be imported before transformers/trl/peft.
 from unsloth import FastModel, UnslothTrainer  # noqa: E402
@@ -69,6 +70,10 @@ def main():
     ap.add_argument("--steps", type=int, default=-1)
     ap.add_argument("--output_dir", default=None)
     ap.add_argument("--eval_max_samples", type=int, default=None)
+    ap.add_argument("--resume", default=None, metavar="PATH|latest",
+                    help="resume from a checkpoint dir, or 'latest' = newest checkpoint-* in output_dir")
+    ap.add_argument("--allow_slow_4bit", action="store_true",
+                    help="permit a QLoRA run (fast MoE patch is unavailable in 4-bit: ~13x slower)")
     cli = ap.parse_args()
 
     cfg = load_config(cli.config)
@@ -83,6 +88,11 @@ def main():
         eval_steps = save_steps = max(1, cli.steps // 2)
 
     load_4bit = resolve_4bit(cfg.get("load_in_4bit", "auto"))
+    if load_4bit and not cli.allow_slow_4bit:
+        raise SystemExit(
+            "[gpu] load_in_4bit resolved to True (free VRAM < 45 GiB or forced). In 4-bit the routed experts are "
+            "bnb Linear4bit, so the grouped-GEMM MoE patch is skipped and training is ~13x slower. Free GPU "
+            "memory and retry, or pass --allow_slow_4bit to run QLoRA anyway.")
     gc = cfg.get("gradient_checkpointing", "unsloth")
 
     args = SFTConfig(
@@ -111,7 +121,7 @@ def main():
         save_strategy="steps",
         save_steps=save_steps,
         save_total_limit=cfg["save_total_limit"],
-        save_only_model=True,
+        save_only_model=False,  # keep optimizer/scheduler/RNG state so --resume works
         load_best_model_at_end=True,
         metric_for_best_model="eval_loss",
         greater_is_better=False,
@@ -150,11 +160,8 @@ def main():
         from moe_fast import patch_moe  # frozen routed experts -> grouped GEMM (same math, ~10x faster)
         print(f"[moe] grouped-GEMM experts patched in {patch_moe(model)} blocks", flush=True)
     if cfg.get("init_adapter"):
-        from peft import set_peft_model_state_dict
-        from safetensors.torch import load_file
-        sd = load_file(str(Path(cfg["init_adapter"]) / "adapter_model.safetensors"))
-        res = set_peft_model_state_dict(model, sd)
-        print(f"[init] loaded adapter {cfg['init_adapter']}; unexpected keys: {len(res.unexpected_keys)}")
+        n_loaded = load_adapter_strict(model, cfg["init_adapter"])  # raises on any mismatch
+        print(f"[init] loaded adapter {cfg['init_adapter']}: {n_loaded} LoRA tensors verified", flush=True)
     lora_mods = sorted({n.rsplit(".lora_A", 1)[0] for n, _ in model.named_parameters() if ".lora_A" in n})
     trainable, total = count_trainable(model)
     print(f"[lora] {len(lora_mods)} LoRA modules; trainable {trainable:,} / {total:,} "
@@ -184,7 +191,11 @@ def main():
     print(f"[check] leading BOS tokens: {n_bos}")
     print("[check] supervised text:", repr(tokenizer.decode([i for i, l in zip(ids, labels) if l != -100])))
 
-    result = trainer.train()
+    resume = None
+    if cli.resume:
+        resume = True if cli.resume == "latest" else cli.resume
+        print(f"[resume] resume_from_checkpoint={resume}", flush=True)
+    result = trainer.train(resume_from_checkpoint=resume)
     best = out_dir / "best"
     trainer.save_model(str(best))
     tokenizer.save_pretrained(str(best))
