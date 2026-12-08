@@ -19,7 +19,6 @@ from vrw.record import read_jsonl
 from vrw.text import is_valid_syllable, strip_diacritics
 
 DOMAINS = ["y_te", "tai_chinh", "kinh_te", "sales", "phap_ly", "cskh", "telecom", "chung"]
-EXCLUDED_SOURCES = {"csconda", "visfd", "uts_bank", "viocd"}  # noisy-only: contain misspellings
 MAX_TFIDF = 300
 MAX_VARIANTS = 6
 MINING_POOL = {"sales": "sales/ecom_ner"}  # product titles are cleaner than generated descriptions
@@ -545,8 +544,6 @@ def _collect_texts(clean_dir: str) -> dict[str, list[str]]:
     seen: dict[str, int] = defaultdict(int)
     res: dict[str, list[str]] = defaultdict(list)
     for p in sorted(Path(clean_dir).glob("*.jsonl")):
-        if p.stem in EXCLUDED_SOURCES:
-            continue
         for r in read_jsonl(p):
             txt = r.text if r.kind == "clean" else r.tgt
             if not txt:
@@ -563,15 +560,13 @@ def _collect_texts(clean_dir: str) -> dict[str, list[str]]:
 
 
 def _scan_vocab(clean_dir: Path, phrases: set, min_syl: int = 50) -> tuple[set, Counter]:
-    """One pass over data/clean (non-noisy-only sources): common syllables + counts of given phrases."""
+    """One pass over data/clean : common syllables + counts of given phrases."""
     syl: Counter = Counter()
     first: dict[str, set] = defaultdict(set)
     for g in phrases:
         first[g[0]].add(len(g))
     pc: Counter = Counter()
     for p in sorted(clean_dir.glob("*.jsonl")):
-        if p.stem in EXCLUDED_SOURCES:
-            continue
         for r in read_jsonl(p):
             txt = r.text if r.kind == "clean" else r.tgt
             if not txt:

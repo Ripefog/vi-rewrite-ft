@@ -112,6 +112,8 @@ def clean(interim: str, out: str, reports: str, workers: int, dropped_dir: str |
     if dropped_dir:  # up to 30 examples per (source, reason), for manual review
         d = Path(dropped_dir)
         d.mkdir(parents=True, exist_ok=True)
+        for old in d.glob("*.jsonl"):  # drop stale samples from earlier runs / removed sources
+            old.unlink()
         for (src, reason), rs in dropped_log.items():
             write_jsonl(d / f"{src}.{reason}.jsonl", rs)
     print(f"done in {time.time() - t0:.0f}s", flush=True)

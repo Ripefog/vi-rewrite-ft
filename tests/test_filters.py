@@ -58,3 +58,18 @@ def test_noisy_length_only():
     r = Record(id="n", source="t", domain="cskh", kind="noisy", text="ko dc ạ shop oi")
     assert filter_noisy(r)[0]
     assert filter_noisy(Record(id="n", source="t", domain="cskh", kind="noisy", text="ok ạ"))[1] == "too_short"
+
+
+def test_pair_tgt_tolerates_brand_tokens():
+    tgt = "Hôm nay trời nắng đẹp và chúng tôi đi chơi công viên tesla key fob"  # valid ratio ~0.92
+    assert filter_pair(pair(tgt.replace("chúng tôi", "chúg tôi"), tgt)) == (True, "")
+
+
+def test_pair_tgt_min_three_words():
+    assert filter_pair(pair("Xa Yen Bai", "Xã Yên Bài")) == (True, "")
+    assert filter_pair(pair("Xa Yen", "Xã Yên"))[1] == "tgt_too_short"
+
+
+def test_clean_text_keeps_strict_ratio():
+    s = "Hôm nay trời nắng đẹp và chúng tôi đi chơi công viên tesla key fob"
+    assert filter_clean(clean(s))[1] == "low_valid_ratio"

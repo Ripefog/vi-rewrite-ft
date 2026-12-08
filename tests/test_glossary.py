@@ -53,11 +53,11 @@ def test_build_glossary_telecom_seed(tmp_path):
     assert all(t.domain == "telecom" and t.source == "seed" for t in ts)
 
 
-def test_build_glossary_excludes_noisy_sources(tmp_path):
+def test_build_glossary_ignores_noisy_kind_records(tmp_path):
     from vrw.record import Record, write_jsonl
-    rows = [Record(id=f"x{i}", source="uts_bank", domain="tai_chinh", kind="noisy",
+    rows = [Record(id=f"x{i}", source="noisy_src", domain="tai_chinh", kind="noisy",
                    text="vay thế chấp lãi suất ưu đãi") for i in range(20)]
-    write_jsonl(tmp_path / "uts_bank.jsonl", rows)
+    write_jsonl(tmp_path / "noisy_src.jsonl", rows)
     ts = build_glossary("tai_chinh", tmp_path, tmp_path)
     assert not any(t.source == "tfidf" for t in ts)
     assert any(t.term == "Vietcombank" for t in ts)
