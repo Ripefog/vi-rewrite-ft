@@ -1,10 +1,14 @@
-"""LoRA SFT of MiniCPM5-15B-A2.5B with Unsloth (based on OpenBMB's train_unsloth.py recipe).
+"""LoRA SFT with Unsloth on the `messages` field of data/sft/*.jsonl, loss on assistant content only.
 
-    python train/train.py --config configs/train_stage_a.yaml [--max_samples N] [--steps N] [--output_dir DIR]
-                          [--resume PATH|latest] [--allow_slow_4bit]
+    python train/train.py --config configs/train_stage_a_qwen4.yaml [--max_samples N] [--steps N]
+                          [--output_dir DIR] [--resume PATH|latest] [--allow_slow_4bit]
 
-Trains on the `messages` field of data/sft/*.jsonl, loss on assistant content only, non-thinking chat
-rendering (empty <think></think> block, identical to inference with enable_thinking=False).
+Model family is detected from the checkpoint's config.json:
+  qwen4   (Qwen/Qwen4-35B-A3B-FP8, default configs *_qwen4.yaml): ids + labels from Qwen's reference chat
+          encoder (thinking off == reasoning_effort "off"), cross-checked against prompt-prefix masking;
+          optional Unsloth block swap (offload_layers).
+  minicpm (legacy MiniCPM5 configs): string render + train_on_responses_only, optional grouped-GEMM MoE.
+Both render exactly what inference sees with enable_thinking=False.
 """
 from __future__ import annotations
 
@@ -17,7 +21,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (DEFAULT_TARGET_REGEX, INSTRUCTION_PART, RESPONSE_PART, ROOT, count_trainable,  # noqa: E402
-                    load_adapter_strict, load_config, read_jsonl, resolve_4bit)
+                    cap_vram, load_adapter_strict, load_config, model_family, qwen4_tokens_and_labels, read_jsonl,
+                    resolve_4bit)
 
 # Unsloth must be imported before transformers/trl/peft.
 from unsloth import FastModel, UnslothTrainer  # noqa: E402
@@ -25,19 +30,31 @@ from unsloth.chat_templates import train_on_responses_only  # noqa: E402
 
 import torch  # noqa: E402
 from datasets import Dataset  # noqa: E402
-from transformers import TrainerCallback, set_seed  # noqa: E402
+from transformers import AutoTokenizer, TrainerCallback, set_seed  # noqa: E402
 from trl import SFTConfig  # noqa: E402
 
 
+def host_ram_gib() -> tuple[float, float]:
+    """(this process RSS, system available) in GiB."""
+    import psutil
+    return psutil.Process().memory_info().rss / (1 << 30), psutil.virtual_memory().available / (1 << 30)
+
+
 class ThroughputCallback(TrainerCallback):
-    """Logs peak VRAM and step wall-clock; tokens/s comes from num_input_tokens_seen."""
+    """Logs peak VRAM, host RAM and step wall-clock; tokens/s comes from num_input_tokens_seen."""
 
     def __init__(self):
         self.t0 = None
+        self.peak_rss = 0.0
+        self.min_avail = float("inf")
 
     def on_train_begin(self, args, state, control, **kw):
         torch.cuda.reset_peak_memory_stats()
         self.t0 = time.time()
+
+    def on_step_end(self, args, state, control, **kw):
+        rss, avail = host_ram_gib()
+        self.peak_rss, self.min_avail = max(self.peak_rss, rss), min(self.min_avail, avail)
 
     def on_log(self, args, state, control, logs=None, **kw):
         if logs is None:
@@ -46,8 +63,22 @@ class ThroughputCallback(TrainerCallback):
         logs["peak_reserved_gib"] = round(torch.cuda.max_memory_reserved() / (1 << 30), 2)
         el = time.time() - self.t0
         logs["elapsed_s"] = round(el, 1)
+        logs["peak_rss_gib"] = round(self.peak_rss, 2)
+        logs["min_ram_avail_gib"] = round(self.min_avail, 2)
         if state.num_input_tokens_seen:
             logs["tok_per_s"] = round(state.num_input_tokens_seen / el, 1)
+
+
+def build_dataset_qwen4(rows, tokenizer, max_len):
+    """Pre-tokenized ids + labels from the Qwen4 reference encoder (masking cross-checked per example)."""
+    feats, dropped = [], 0
+    for r in rows:
+        ids, labels = qwen4_tokens_and_labels(tokenizer, r["messages"])
+        if len(ids) > max_len:  # never truncate away the target
+            dropped += 1
+            continue
+        feats.append({"input_ids": ids, "attention_mask": [1] * len(ids), "labels": labels})
+    return Dataset.from_list(feats), dropped
 
 
 def build_dataset(rows, tokenizer, max_len):
@@ -87,8 +118,16 @@ def main():
     if 0 < cli.steps <= eval_steps:  # short runs (smoke): still exercise eval + checkpointing
         eval_steps = save_steps = max(1, cli.steps // 2)
 
-    load_4bit = resolve_4bit(cfg.get("load_in_4bit", "auto"))
-    if load_4bit and not cli.allow_slow_4bit:
+    family = model_family(cfg["model"])
+    print(f"[model] {cfg['model']} family={family}", flush=True)
+    if family == "qwen4":
+        # FP8 checkpoint: weights stay FP8 (no bnb 4-bit); VRAM pressure is handled by block swap.
+        print(f"[gpu] free VRAM: {torch.cuda.mem_get_info()[0] / (1 << 30):.1f} GiB", flush=True)
+        load_4bit = bool(cfg.get("load_in_4bit", False))
+        cap_vram(cfg.get("vram_cap_gib"))
+    else:
+        load_4bit = resolve_4bit(cfg.get("load_in_4bit", "auto"))
+    if family != "qwen4" and load_4bit and not cli.allow_slow_4bit:
         raise SystemExit(
             "[gpu] load_in_4bit resolved to True (free VRAM < 45 GiB or forced). In 4-bit the routed experts are "
             "bnb Linear4bit, so the grouped-GEMM MoE patch is skipped and training is ~13x slower. Free GPU "
@@ -131,6 +170,118 @@ def main():
         data_seed=seed,
     )
 
+    train_rows = read_jsonl(cfg["train_file"], cfg.get("groups"), cli.max_samples, seed)
+    eval_n = cli.eval_max_samples or cfg.get("eval_max_samples")
+    eval_rows = read_jsonl(cfg["eval_file"], cfg.get("eval_groups"), eval_n, seed)
+    if family == "qwen4":
+        # Reference tokenizer (tiktoken, remote code); data is tokenized before the model load (host RAM).
+        tokenizer = AutoTokenizer.from_pretrained(cfg["model"], trust_remote_code=True)
+        train_ds, dropped = build_dataset_qwen4(train_rows, tokenizer, max_len)
+        eval_ds, edropped = build_dataset_qwen4(eval_rows, tokenizer, max_len)
+        model, tokenizer = load_qwen4(cfg, tokenizer, gc, seed)
+    else:
+        model, tokenizer, train_ds, dropped, eval_ds, edropped = load_minicpm(
+            cfg, train_rows, eval_rows, load_4bit, gc, seed, max_len)
+    print(f"[data] train {len(train_ds)} (dropped {dropped} > {max_len} tok), eval {len(eval_ds)} "
+          f"(dropped {edropped})", flush=True)
+    if cfg.get("init_adapter"):
+        n_loaded = load_adapter_strict(model, cfg["init_adapter"])  # raises on any mismatch
+        print(f"[init] loaded adapter {cfg['init_adapter']}: {n_loaded} LoRA tensors verified", flush=True)
+    lora_mods = sorted({n.rsplit(".lora_A", 1)[0] for n, _ in model.named_parameters() if ".lora_A" in n})
+    trainable, total = count_trainable(model)
+    print(f"[lora] {len(lora_mods)} LoRA modules; trainable {trainable:,} / {total:,} "
+          f"({100 * trainable / total:.3f}%)", flush=True)
+    print("[lora] sample modules:", lora_mods[:6], "...", lora_mods[-3:], flush=True)
+    (out_dir / "lora_modules.txt").write_text("\n".join(lora_mods) + "\n", encoding="utf-8")
+
+    trainer = UnslothTrainer(model=model, args=args, train_dataset=train_ds, eval_dataset=eval_ds,
+                             processing_class=tokenizer, callbacks=[ThroughputCallback()])
+    if family != "qwen4" and cfg.get("train_on_responses_only", True):
+        trainer = train_on_responses_only(trainer, instruction_part=INSTRUCTION_PART,
+                                          response_part=RESPONSE_PART)
+    # Sanity: show what the loss sees for one example, after the trainer's own preprocessing + collator.
+    ex = trainer.train_dataset[0]
+    ids, labels = ex["input_ids"], ex["labels"]
+    batch = trainer.data_collator([trainer.train_dataset[0]])
+    if batch["labels"][0].tolist() != list(labels):
+        raise RuntimeError("[check] collator changed the labels of example 0")
+    n_bos = sum(1 for i in ids[:3] if tokenizer.bos_token_id is not None and i == tokenizer.bos_token_id)
+    print(f"[check] leading BOS tokens: {n_bos}")
+    print("[check] rendered:", repr(tokenizer.decode(ids)))
+    print("[check] supervised text:", repr(tokenizer.decode([i for i, l in zip(ids, labels) if l != -100])))
+
+    resume = None
+    if cli.resume:
+        resume = True if cli.resume == "latest" else cli.resume
+        print(f"[resume] resume_from_checkpoint={resume}", flush=True)
+    result = trainer.train(resume_from_checkpoint=resume)
+    best = out_dir / "best"
+    trainer.save_model(str(best))
+    tokenizer.save_pretrained(str(best))
+    final_eval = trainer.evaluate()
+    rss, avail = host_ram_gib()
+    cb = next(c for c in trainer.callback_handler.callbacks if isinstance(c, ThroughputCallback))
+    stats = {
+        "train_runtime_s": result.metrics.get("train_runtime"),
+        "train_loss": result.metrics.get("train_loss"),
+        "global_step": trainer.state.global_step,
+        "num_input_tokens_seen": trainer.state.num_input_tokens_seen,
+        "tok_per_s": trainer.state.num_input_tokens_seen / max(result.metrics.get("train_runtime", 1), 1e-9),
+        "peak_alloc_gib": torch.cuda.max_memory_allocated() / (1 << 30),
+        "peak_reserved_gib": torch.cuda.max_memory_reserved() / (1 << 30),
+        "peak_rss_gib": max(cb.peak_rss, rss),
+        "min_ram_avail_gib": min(cb.min_avail, avail),
+        "best_checkpoint": trainer.state.best_model_checkpoint,
+        "final_eval": final_eval,
+        "family": family,
+        "load_in_4bit": load_4bit,
+        "offload_layers": cfg.get("offload_layers", 0),
+        "trainable_params": trainable,
+        "n_train": len(train_ds),
+        "n_eval": len(eval_ds),
+    }
+    (out_dir / "train_stats.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    (out_dir / "log_history.json").write_text(json.dumps(trainer.state.log_history, indent=1), encoding="utf-8")
+    print("[done]", json.dumps(stats, indent=2), flush=True)
+
+
+def load_qwen4(cfg, tokenizer, gc, seed):
+    """FP8 Qwen4 via Unsloth FastModel (+ block swap); LoRA on the language attention modules."""
+    offload = cfg.get("offload_layers", 0)
+    model, _processor = FastModel.from_pretrained(
+        model_name=cfg["model"],
+        max_seq_length=cfg["max_seq_length"],
+        load_in_4bit=False,
+        full_finetuning=False,
+        trust_remote_code=True,
+        device_map={"": torch.cuda.current_device()},
+        use_gradient_checkpointing=gc,
+        offload_layers=offload,
+        **(cfg.get("from_pretrained_kwargs") or {}),
+    )
+    print(f"[gpu] after load: alloc {torch.cuda.memory_allocated() / (1 << 30):.1f} GiB, "
+          f"free {torch.cuda.mem_get_info()[0] / (1 << 30):.1f} GiB, host rss {host_ram_gib()[0]:.1f} GiB",
+          flush=True)
+    peft_kw = dict(finetune_vision_layers=False, finetune_language_layers=True,
+                   finetune_attention_modules=True, finetune_mlp_modules=False)
+    if cfg.get("target_modules"):
+        peft_kw = {"target_modules": cfg["target_modules"]}
+    if offload:
+        peft_kw["offload_layers"] = offload
+    model = FastModel.get_peft_model(
+        model,
+        r=cfg["lora_r"],
+        lora_alpha=cfg["lora_alpha"],
+        lora_dropout=cfg["lora_dropout"],
+        bias="none",
+        use_gradient_checkpointing=gc,
+        random_state=seed,
+        **peft_kw,
+    )
+    return model, tokenizer
+
+
+def load_minicpm(cfg, train_rows, eval_rows, load_4bit, gc, seed, max_len):
     model, tokenizer = FastModel.from_pretrained(
         model_name=cfg["model"],
         max_seq_length=max_len,
@@ -159,65 +310,11 @@ def main():
     if cfg.get("fast_moe", True) and not load_4bit:
         from moe_fast import patch_moe  # frozen routed experts -> grouped GEMM (same math, ~10x faster)
         print(f"[moe] grouped-GEMM experts patched in {patch_moe(model)} blocks", flush=True)
-    if cfg.get("init_adapter"):
-        n_loaded = load_adapter_strict(model, cfg["init_adapter"])  # raises on any mismatch
-        print(f"[init] loaded adapter {cfg['init_adapter']}: {n_loaded} LoRA tensors verified", flush=True)
-    lora_mods = sorted({n.rsplit(".lora_A", 1)[0] for n, _ in model.named_parameters() if ".lora_A" in n})
-    trainable, total = count_trainable(model)
-    print(f"[lora] {len(lora_mods)} LoRA modules; trainable {trainable:,} / {total:,} "
-          f"({100 * trainable / total:.3f}%)", flush=True)
-    print("[lora] sample modules:", lora_mods[:6], "...", lora_mods[-3:], flush=True)
-    (out_dir / "lora_modules.txt").write_text("\n".join(lora_mods) + "\n", encoding="utf-8")
-
-    train_rows = read_jsonl(cfg["train_file"], cfg.get("groups"), cli.max_samples, seed)
-    eval_n = cli.eval_max_samples or cfg.get("eval_max_samples")
-    eval_rows = read_jsonl(cfg["eval_file"], cfg.get("eval_groups"), eval_n, seed)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     train_ds, dropped = build_dataset(train_rows, tokenizer, max_len)
     eval_ds, edropped = build_dataset(eval_rows, tokenizer, max_len)
-    print(f"[data] train {len(train_ds)} (dropped {dropped} > {max_len} tok), eval {len(eval_ds)} "
-          f"(dropped {edropped})", flush=True)
-
-    trainer = UnslothTrainer(model=model, args=args, train_dataset=train_ds, eval_dataset=eval_ds,
-                             processing_class=tokenizer, callbacks=[ThroughputCallback()])
-    if cfg.get("train_on_responses_only", True):
-        trainer = train_on_responses_only(trainer, instruction_part=INSTRUCTION_PART,
-                                          response_part=RESPONSE_PART)
-    # Sanity: show what the loss sees for one example.
-    ex = trainer.train_dataset[0]
-    ids, labels = ex["input_ids"], ex["labels"]
-    n_bos = sum(1 for i in ids[:3] if i == tokenizer.bos_token_id)
-    print(f"[check] leading BOS tokens: {n_bos}")
-    print("[check] supervised text:", repr(tokenizer.decode([i for i, l in zip(ids, labels) if l != -100])))
-
-    resume = None
-    if cli.resume:
-        resume = True if cli.resume == "latest" else cli.resume
-        print(f"[resume] resume_from_checkpoint={resume}", flush=True)
-    result = trainer.train(resume_from_checkpoint=resume)
-    best = out_dir / "best"
-    trainer.save_model(str(best))
-    tokenizer.save_pretrained(str(best))
-    final_eval = trainer.evaluate()
-    stats = {
-        "train_runtime_s": result.metrics.get("train_runtime"),
-        "train_loss": result.metrics.get("train_loss"),
-        "global_step": trainer.state.global_step,
-        "num_input_tokens_seen": trainer.state.num_input_tokens_seen,
-        "tok_per_s": trainer.state.num_input_tokens_seen / max(result.metrics.get("train_runtime", 1), 1e-9),
-        "peak_alloc_gib": torch.cuda.max_memory_allocated() / (1 << 30),
-        "peak_reserved_gib": torch.cuda.max_memory_reserved() / (1 << 30),
-        "best_checkpoint": trainer.state.best_model_checkpoint,
-        "final_eval": final_eval,
-        "load_in_4bit": load_4bit,
-        "trainable_params": trainable,
-        "n_train": len(train_ds),
-        "n_eval": len(eval_ds),
-    }
-    (out_dir / "train_stats.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
-    (out_dir / "log_history.json").write_text(json.dumps(trainer.state.log_history, indent=1), encoding="utf-8")
-    print("[done]", json.dumps(stats, indent=2), flush=True)
+    return model, tokenizer, train_ds, dropped, eval_ds, edropped
 
 
 if __name__ == "__main__":

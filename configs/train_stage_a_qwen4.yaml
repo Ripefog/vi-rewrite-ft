@@ -1,0 +1,39 @@
+# Stage A on Qwen4-35B-A3B (FP8 checkpoint) — Task 13b. Same data/schedule as train_stage_a.yaml.
+run_name: stage_a_qwen4
+model: ckpt/Qwen4-35B-A3B-FP8
+train_file: data/sft/train.jsonl
+# Effective set is pair_general + identity (asr_real / real_pseudo have no data; Task 13 addendum).
+groups: [pair_general, asr_real, real_pseudo, identity]
+eval_file: data/sft/dev.jsonl
+eval_groups: [pair_dev, identity]
+eval_max_samples: 1000
+output_dir: outputs/stage_a_qwen4
+seed: 42
+
+# LoRA on the language attention modules only (Unsloth's Qwen4 recipe flags: vision off, MLP off).
+# target_modules: null -> FastModel.get_peft_model(finetune_vision_layers=False, finetune_language_layers=True,
+# finetune_attention_modules=True, finetune_mlp_modules=False); routed experts, router, shared experts, engram
+# (n-gram embedding), PLE, embeddings, lm_head and vision stay frozen. See outputs/stage_a_qwen4/lora_modules.txt.
+target_modules: null
+lora_r: 32
+lora_alpha: 64
+lora_dropout: 0.0
+
+max_seq_length: 1024
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 32     # effective batch 32
+learning_rate: 1.0e-4
+lr_scheduler: cosine
+warmup_ratio: 0.03
+weight_decay: 0.1
+num_train_epochs: 1
+bf16: true
+gradient_checkpointing: unsloth
+logging_steps: 10
+eval_steps: 500
+save_steps: 500
+save_total_limit: 2
+load_in_4bit: false   # FP8 weights are used as-is; no bnb
+offload_layers: auto  # Unsloth block swap; auto = fit under vram_cap_gib
+fast_moe: false       # MiniCPM-only grouped-GEMM patch; never used for Qwen4
+vram_cap_gib: 43     # shared GPU: stay below the ~47 GiB currently free

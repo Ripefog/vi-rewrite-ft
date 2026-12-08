@@ -25,6 +25,77 @@ DEFAULT_TARGET_REGEX = (
 INSTRUCTION_PART = "<|im_start|>user\n"
 RESPONSE_PART = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
+# ---- Qwen4 (qwen4_moe) -------------------------------------------------------------------------
+# Qwen4 ships a Python reference chat encoder (encoding_qwen4.Qwen4ChatEncoder, used by the remote-code
+# Qwen4Tokenizer). Each segment is tokenized on its own: scaffolding with control tokens allowed, message text
+# with control tokens disallowed, so tokenizing a rendered *string* does NOT reproduce its ids. We therefore
+# always encode messages -> ids directly. With enable_thinking=False (== reasoning_effort="off") it renders
+#   <|im_start|>system\nReasoning effort is set to off.<|im_end|>\n            (injected by the encoder)
+#   <|im_start|>system\n{our system prompt}<|im_end|>\n
+#   <|im_start|>user\n{user}<|im_end|>\n
+#   <|im_start|>assistant\n<think></think>{assistant, outer whitespace stripped}<|im_end|>\n
+# and the generation prompt ends with "<|im_start|>assistant\n<think></think>" (no newline).
+QWEN4_RESPONSE_MARKER = "<|im_start|>assistant\n<think></think>"
+QWEN4_END_OF_TURN = "<|im_end|>"
+
+
+def model_family(model_path: str | Path) -> str:
+    """'qwen4' for qwen4_moe/qwen4 checkpoints, 'minicpm' otherwise (from config.json model_type)."""
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.is_absolute():
+        cfg_path = ROOT / cfg_path
+    mt = ""
+    if cfg_path.exists():
+        mt = str(json.loads(cfg_path.read_text(encoding="utf-8")).get("model_type", "")).lower()
+    return "qwen4" if mt.startswith("qwen4") else "minicpm"
+
+
+def qwen4_encoder(tokenizer):
+    """The reference Qwen4ChatEncoder bound to a loaded (trust_remote_code) Qwen4Tokenizer."""
+    import sys
+    mod = sys.modules[type(tokenizer).__module__]
+    enc_cls = getattr(mod, "Qwen4ChatEncoder", None)
+    if enc_cls is None:
+        raise RuntimeError(f"{type(tokenizer).__name__} is not the Qwen4 reference tokenizer "
+                           "(load it with trust_remote_code=True from the checkpoint dir)")
+    return enc_cls(tokenizer)
+
+
+def qwen4_prompt_ids(tokenizer, messages: list[dict]) -> list[int]:
+    """Generation prompt ids (assistant turns dropped), thinking off."""
+    msgs = [m for m in messages if m["role"] != "assistant"]
+    return list(tokenizer.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True,
+                                              enable_thinking=False))
+
+
+def qwen4_tokens_and_labels(tokenizer, messages: list[dict], check: bool = True) -> tuple[list[int], list[int]]:
+    """(input_ids, labels) for one single-turn SFT example: loss on assistant content + <|im_end|> only.
+
+    Labels come from the reference encoder's own trainable flags. With check=True they are cross-checked
+    against an independent derivation: the thinking-off generation prompt must be an exact token prefix of
+    the full render, everything after it is supervised except the trailing "\n" after <|im_end|>, and the
+    ids must equal apply_chat_template(tokenize=True, add_generation_prompt=False). Raises on any mismatch.
+    """
+    from_enc = qwen4_encoder(tokenizer).render_tokens_and_labels(messages, enable_thinking=False)
+    ids, labels = list(from_enc[0]), list(from_enc[1])
+    if check:
+        ref = list(tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=False,
+                                                 enable_thinking=False))
+        if ids != ref:
+            raise RuntimeError("Qwen4 encoder ids differ from apply_chat_template ids")
+        prompt = qwen4_prompt_ids(tokenizer, messages)
+        n = len(prompt)
+        if ids[:n] != prompt:
+            raise RuntimeError("Qwen4: generation prompt is not a token prefix of the training render")
+        eot = tokenizer.convert_tokens_to_ids(QWEN4_END_OF_TURN)
+        if ids[-2] != eot or tokenizer.decode(ids[-1:]) != "\n":
+            raise RuntimeError("Qwen4: render does not end with <|im_end|>\\n")
+        expect = [-100] * n + ids[n:-1] + [-100]
+        if labels != expect:
+            raise RuntimeError("Qwen4: encoder labels disagree with prompt-prefix masking")
+    return ids, labels
+
+
 # A think block plus the blank-line separator the chat template puts after it ("</think>\n\n").
 THINK_RE = re.compile(r"<think>.*?</think>\n{0,2}", re.S)
 
@@ -118,6 +189,17 @@ def gpu_free_gb() -> float:
     import torch
     free, _ = torch.cuda.mem_get_info()
     return free / (1 << 30)
+
+
+def cap_vram(cap_gib: float | None) -> None:
+    """Shared GPU: cap this process (torch allocator + Unsloth's auto block-swap planner both honour it)."""
+    if not cap_gib:
+        return
+    import torch
+    free, total = torch.cuda.mem_get_info()
+    cap = min(float(cap_gib), free / (1 << 30))
+    torch.cuda.set_per_process_memory_fraction(cap * (1 << 30) / total)
+    print(f"[gpu] VRAM cap {cap:.1f} GiB (requested {cap_gib}, free {free / (1 << 30):.1f} GiB)", flush=True)
 
 
 def resolve_4bit(setting, threshold_gb: float = 45.0) -> bool:

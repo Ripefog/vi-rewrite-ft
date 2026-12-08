@@ -1,9 +1,13 @@
 """Tokenizer fertility (tokens per whitespace word) on clean Vietnamese text (y_te + chung).
 
-    python scripts/tokenizer_fertility.py --n 10000 [--tokenizers name=path ...]
+    python scripts/tokenizer_fertility.py --n 10000 [--tokenizers name=path ...] [--out FILE]
+    python scripts/tokenizer_fertility.py --tokenizers qwen4=ckpt/Qwen4-35B-A3B-FP8 \
+        --out outputs/reports/fertility_qwen4.json
 
-Default tokenizers: MiniCPM5 (ckpt/MiniCPM5-15B-A2.5B) and Qwen3.5-4B (/home/ubuntu/workspace/models/Qwen3.5-4B);
-missing paths are skipped and listed in the output.
+Default tokenizers: Qwen4 (ckpt/Qwen4-35B-A3B-FP8), MiniCPM5 (ckpt/MiniCPM5-15B-A2.5B) and Qwen3.5-4B
+(/home/ubuntu/workspace/models/Qwen3.5-4B); missing paths are skipped and listed in the output.
+Tokenizers exposing `tokenize_segment` (Qwen4's reference tiktoken tokenizer) are measured the way the chat
+encoder tokenizes message text (control tokens disallowed).
 """
 from __future__ import annotations
 
@@ -15,6 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULTS = {
+    "qwen4": str(ROOT / "ckpt/Qwen4-35B-A3B-FP8"),
     "minicpm5": str(ROOT / "ckpt/MiniCPM5-15B-A2.5B"),
     "qwen3.5-4b": "/home/ubuntu/workspace/models/Qwen3.5-4B",
 }
@@ -58,7 +63,10 @@ def main():
             result["skipped"][name] = f"not found: {path}"
             continue
         tok = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
-        ids = tok([t["text"] for t in texts], add_special_tokens=False).input_ids
+        if hasattr(tok, "tokenize_segment"):
+            ids = [tok.tokenize_segment(t["text"], allow_special=False) for t in texts]
+        else:
+            ids = tok([t["text"] for t in texts], add_special_tokens=False).input_ids
         lens = [len(x) for x in ids]
         per_dom = {}
         for d in sorted(set(t["domain"] for t in texts)):

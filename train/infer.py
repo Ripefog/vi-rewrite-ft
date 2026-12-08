@@ -1,9 +1,13 @@
-"""Batch inference for MiniCPM5 (+ optional LoRA adapter); greedy, enable_thinking=False.
+"""Batch inference (+ optional LoRA adapter); greedy, enable_thinking=False (Qwen4: reasoning_effort "off").
 
 File mode:
-    python train/infer.py --model ckpt/MiniCPM5-15B-A2.5B [--adapter DIR] --input X.jsonl --output Y.jsonl [--limit N]
+    python train/infer.py --model ckpt/Qwen4-35B-A3B-FP8 [--adapter DIR] --input X.jsonl --output Y.jsonl [--limit N]
 Eval mode (vrw.eval.run.run_eval over data/sft/test_*.jsonl):
     python train/infer.py --model ... [--adapter DIR] --eval --run_name NAME [--limit 200] [--few_shot 3]
+
+Qwen4 (FP8): loaded through Unsloth FastModel (same loader/offload as training, --offload_layers N), prompts
+are token ids from Qwen's reference chat encoder; stop ids = generation_config.eos_token_id.
+MiniCPM5 (legacy): plain transformers + optional grouped-GEMM MoE patch.
 
 max_new_tokens per batch = int(1.5 * max(user-turn tokens in batch)) + 16, no global cap.
 Any <think>...</think> in the output is stripped and counted.
@@ -17,10 +21,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import ROOT, read_jsonl, strip_think  # noqa: E402
-
-import torch  # noqa: E402
-from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: E402
+from common import ROOT, model_family, qwen4_prompt_ids, read_jsonl, strip_think  # noqa: E402
 
 # Few-shot demos for the zero-shot baseline (inserted as prior user/assistant turns after the system prompt).
 FEW_SHOT = [
@@ -33,24 +34,48 @@ FEW_SHOT = [
 ]
 
 
+def _load_qwen4(model_path: str, adapter: str | None, offload_layers):
+    """FP8 Qwen4 through Unsloth (FP8 weights kept, engram/offloaded layers in host RAM)."""
+    from unsloth import FastModel  # before transformers/peft
+    import torch
+    model, _ = FastModel.from_pretrained(
+        model_name=model_path, max_seq_length=4096, load_in_4bit=False, full_finetuning=False,
+        trust_remote_code=True, device_map={"": torch.cuda.current_device()},
+        offload_layers=offload_layers)
+    if adapter:
+        from peft import PeftModel
+        from common import load_adapter_strict
+        model = PeftModel.from_pretrained(model, adapter, is_trainable=False)
+        print(f"[adapter] {adapter}: {load_adapter_strict(model, adapter)} LoRA tensors verified", flush=True)
+    FastModel.for_inference(model)
+    return model
+
+
 class Predictor:
     def __init__(self, model_path: str, adapter: str | None = None, batch_size: int = 32,
-                 few_shot: int = 0, max_batch_tokens: int = 48000, fast_moe: bool = True):
+                 few_shot: int = 0, max_batch_tokens: int = 48000, fast_moe: bool = True,
+                 offload_layers=0):
+        self.family = model_family(model_path)
+        if self.family == "qwen4":
+            self.model = _load_qwen4(model_path, adapter, offload_layers)
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        import torch
         self.tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
         self.tok.padding_side = "left"
         if self.tok.pad_token is None:
             self.tok.pad_token = self.tok.eos_token
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_path, dtype=torch.bfloat16, device_map={"": 0},
-            attn_implementation="sdpa", trust_remote_code=True)
-        if fast_moe:
-            from moe_fast import patch_moe
-            print(f"[moe] grouped-GEMM experts patched in {patch_moe(self.model)} blocks", flush=True)
-        if adapter:
-            from common import disable_peft_torchao
-            disable_peft_torchao()
-            from peft import PeftModel
-            self.model = PeftModel.from_pretrained(self.model, adapter)
+        if self.family != "qwen4":
+            self.model = AutoModelForCausalLM.from_pretrained(
+                model_path, dtype=torch.bfloat16, device_map={"": 0},
+                attn_implementation="sdpa", trust_remote_code=True)
+            if fast_moe:
+                from moe_fast import patch_moe
+                print(f"[moe] grouped-GEMM experts patched in {patch_moe(self.model)} blocks", flush=True)
+            if adapter:
+                from common import disable_peft_torchao
+                disable_peft_torchao()
+                from peft import PeftModel
+                self.model = PeftModel.from_pretrained(self.model, adapter)
         self.model.eval()
         self.batch_size = batch_size
         self.max_batch_tokens = max_batch_tokens
@@ -62,7 +87,7 @@ class Predictor:
         self.gen_tokens = 0
         self.gen_time = 0.0
 
-    def _prompt(self, messages: list[dict]) -> str:
+    def _messages(self, messages: list[dict]) -> list[dict]:
         msgs = [m for m in messages if m["role"] != "assistant"]
         if self.few_shot:
             demos = []
@@ -70,22 +95,34 @@ class Predictor:
                 demos += [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
             i = 1 if msgs and msgs[0]["role"] == "system" else 0
             msgs = msgs[:i] + demos + msgs[i:]
-        return self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
+        return msgs
+
+    def _prompt(self, messages: list[dict]) -> list[int]:
+        """Prompt token ids (Qwen4: reference encoder ids; never re-tokenize a rendered string)."""
+        msgs = self._messages(messages)
+        if self.family == "qwen4":
+            return qwen4_prompt_ids(self.tok, msgs)
+        text = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
                                             enable_thinking=False)
+        return self.tok(text, add_special_tokens=False).input_ids
 
     def _user_len(self, messages: list[dict]) -> int:
         user = [m["content"] for m in messages if m["role"] == "user"][-1]
         return len(self.tok(user, add_special_tokens=False).input_ids)
 
-    @torch.inference_mode()
-    def _generate(self, prompts: list[str], budgets: list[int]) -> list[str]:
-        enc = self.tok(prompts, return_tensors="pt", padding=True, add_special_tokens=False).to(0)
+    def _generate(self, prompts: list[list[int]], budgets: list[int]) -> list[str]:
+        import torch
+        width = max(len(p) for p in prompts)
+        pad = self.tok.pad_token_id
+        input_ids = torch.tensor([[pad] * (width - len(p)) + p for p in prompts], device="cuda")
+        attn = torch.tensor([[0] * (width - len(p)) + [1] * len(p) for p in prompts], device="cuda")
         t0 = time.time()
-        out = self.model.generate(**enc, max_new_tokens=max(budgets), do_sample=False,
-                                  temperature=None, top_p=None, top_k=None,
-                                  eos_token_id=self.eos, pad_token_id=self.tok.pad_token_id)
+        with torch.inference_mode():
+            out = self.model.generate(input_ids=input_ids, attention_mask=attn, max_new_tokens=max(budgets),
+                                      do_sample=False, temperature=None, top_p=None, top_k=None,
+                                      eos_token_id=self.eos, pad_token_id=pad)
         self.gen_time += time.time() - t0
-        gen = out[:, enc.input_ids.shape[1]:]
+        gen = out[:, width:]
         texts = []
         for row in gen:
             ids = row.tolist()
@@ -98,7 +135,7 @@ class Predictor:
         """items: {id, messages (no assistant), src, domain} -> hypotheses (run_eval predict_fn)."""
         prompts = [self._prompt(it["messages"]) for it in items]
         budgets = [int(1.5 * self._user_len(it["messages"])) + 16 for it in items]
-        plen = [len(self.tok(p, add_special_tokens=False).input_ids) for p in prompts]
+        plen = [len(p) for p in prompts]
         order = sorted(range(len(items)), key=lambda k: -(plen[k] + budgets[k]))
         res: list[str] = [""] * len(items)
         k = 0
@@ -137,14 +174,24 @@ def main():
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--few_shot", type=int, default=0)
     ap.add_argument("--batch_size", type=int, default=32)
-    ap.add_argument("--no_fast_moe", action="store_true", help="use the reference per-expert loop")
+    ap.add_argument("--no_fast_moe", action="store_true", help="MiniCPM: use the reference per-expert loop")
+    ap.add_argument("--offload_layers", default="0", help="Qwen4: Unsloth block swap layer count or 'auto'")
+    ap.add_argument("--max_batch_tokens", type=int, default=48000)
+    ap.add_argument("--vram_cap_gib", type=float, default=None, help="cap this process's VRAM (shared GPU)")
     a = ap.parse_args()
 
     import os
     os.chdir(ROOT)
+    if model_family(a.model) == "qwen4":
+        import unsloth  # noqa: F401  (patch before transformers is imported)
+    import torch
     free = torch.cuda.mem_get_info()[0] / (1 << 30)
     print(f"[gpu] free VRAM before load: {free:.1f} GiB", flush=True)
-    pred = Predictor(a.model, a.adapter, a.batch_size, a.few_shot, fast_moe=not a.no_fast_moe)
+    from common import cap_vram
+    cap_vram(a.vram_cap_gib)
+    offload = a.offload_layers if a.offload_layers == "auto" else int(a.offload_layers)
+    pred = Predictor(a.model, a.adapter, a.batch_size, a.few_shot, max_batch_tokens=a.max_batch_tokens,
+                     fast_moe=not a.no_fast_moe, offload_layers=offload)
     t0 = time.time()
     if a.eval:
         from vrw.eval.run import run_eval
