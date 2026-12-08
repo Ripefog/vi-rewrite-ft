@@ -169,19 +169,18 @@ CONFUSION_SOURCES = ["vilexnorm", "coung21", "teencode_216k", "votrongtinh_spell
 
 
 def confusions(clean_dir: str, sources: list[str], out: str, report: str, min_count: int, top: int) -> int:
-    from vrw.noise.confusions import mine_confusions, save_confusions
+    from vrw.noise.confusions import mine_confusions_multi, save_confusions
     from vrw.record import read_jsonl
 
-    def pairs():
-        for name in sources:
-            n = 0
-            for r in read_jsonl(Path(clean_dir) / f"{name}.jsonl"):
-                if r.kind == "pair" and r.meta.get("split") not in ("test", "dev") and r.src and r.tgt:
-                    n += 1
-                    yield r.src, r.tgt
-            print(f"{name}: {n} train pairs", flush=True)
+    def pairs(name):
+        n = 0
+        for r in read_jsonl(Path(clean_dir) / f"{name}.jsonl"):
+            if r.kind == "pair" and r.meta.get("split") not in ("test", "dev") and r.src and r.tgt:
+                n += 1
+                yield r.src, r.tgt
+        print(f"{name}: {n} train pairs", flush=True)
 
-    conf = mine_confusions(pairs(), min_count=min_count)
+    conf = mine_confusions_multi({n: pairs(n) for n in sources}, min_count=min_count)
     save_confusions(conf, out)
     flat = sorted(((sum(c.values()), k, c) for k, c in conf.items()), reverse=True)
     lines = [f"# Top {top} mined confusions ({len(conf)} keys, min_count={min_count})", "",
