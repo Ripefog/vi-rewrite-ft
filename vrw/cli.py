@@ -1,4 +1,5 @@
-"""CLI: python -m vrw.cli fetch|adapt [--only a,b] | peek <name> -n N | clean | glossary | noise-demo | confusions"""
+"""CLI: python -m vrw.cli fetch|adapt [--only a,b] | peek <name> -n N | clean | glossary | noise-demo | confusions
+| build-sft [--commercial-only] [--force-tests]"""
 from __future__ import annotations
 
 import argparse
@@ -193,6 +194,31 @@ def confusions(clean_dir: str, sources: list[str], out: str, report: str, min_co
     return 0
 
 
+def build_sft(config: str, seed: int, commercial_only: bool, force_tests: bool, out: str | None) -> int:
+    """data/clean -> data/sft/{train,dev,test_*}.jsonl + test_hashes.txt + data/reports/data_card.md.
+    Existing test files are frozen: they are reused (doc hold-out + decontamination) unless --force-tests."""
+    from vrw.sft.mix import (MixConfig, build_mix_with_stats, load_frozen_tests, verify_test_hashes,
+                             write_splits)
+
+    cfg = MixConfig.from_yaml(config)
+    cfg.commercial_only = commercial_only
+    out_dir = Path(out or cfg.paths["out"])
+    frozen = None
+    if list(out_dir.glob("test_*.jsonl")) and not force_tests:
+        if not verify_test_hashes(out_dir):
+            print(f"frozen test sets in {out_dir} do not match test_hashes.txt; refusing to continue")
+            return 1
+        frozen = load_frozen_tests(out_dir)
+        print(f"reusing {len(frozen)} frozen test sets from {out_dir}")
+    splits, info = build_mix_with_stats(cfg, seed, frozen_tests=frozen)
+    rep = write_splits(splits, out_dir, cfg.paths["reports"], seed, info, force_tests=force_tests,
+                       tag_dropout=cfg.tag_dropout)
+    for name, d in rep["splits"].items():
+        print(f"{name}: {d['n']}")
+    print(f"data card -> {Path(cfg.paths['reports']) / 'data_card.md'}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="vrw")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -234,7 +260,15 @@ def main(argv: list[str] | None = None) -> int:
     cf.add_argument("--report", default="data/reports/confusions_top.md")
     cf.add_argument("--min-count", type=int, default=3)
     cf.add_argument("--top", type=int, default=50)
+    bs = sub.add_parser("build-sft")
+    bs.add_argument("--config", default="configs/mix.yaml")
+    bs.add_argument("--seed", type=int, default=42)
+    bs.add_argument("--commercial-only", action="store_true")
+    bs.add_argument("--force-tests", action="store_true", help="regenerate frozen test sets (only before baselines)")
+    bs.add_argument("--out", default=None, help="default: paths.out in the config")
     a = ap.parse_args(argv)
+    if a.cmd == "build-sft":
+        return build_sft(a.config, a.seed, a.commercial_only, a.force_tests, a.out)
     if a.cmd == "confusions":
         return confusions(a.clean, [x for x in a.sources.split(",") if x], a.out, a.report, a.min_count, a.top)
     if a.cmd == "noise-demo":
