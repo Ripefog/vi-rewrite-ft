@@ -267,7 +267,18 @@ def main(argv: list[str] | None = None) -> int:
     bs.add_argument("--commercial-only", action="store_true")
     bs.add_argument("--force-tests", action="store_true", help="regenerate frozen test sets (only before baselines)")
     bs.add_argument("--out", default=None, help="default: paths.out in the config")
+    ev = sub.add_parser("eval-preds", help="recompute eval metrics from a saved preds.jsonl (no model)")
+    ev.add_argument("--preds", required=True)
+    ev.add_argument("--run-name", required=True)
+    ev.add_argument("--out", default="outputs/eval")
+    ev.add_argument("--glossary", default="data/glossary")
     a = ap.parse_args(argv)
+    if a.cmd == "eval-preds":
+        from vrw.eval.run import eval_preds
+        res = eval_preds(Path(a.preds), a.run_name, Path(a.out), a.glossary)
+        for t, m in res.items():
+            print(t, {k: (round(v, 4) if isinstance(v, float) else v) for k, v in m.items() if k != "by_domain"})
+        return 0
     if a.cmd == "build-sft":
         return build_sft(a.config, a.seed, a.commercial_only, a.force_tests, a.out)
     if a.cmd == "confusions":
