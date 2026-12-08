@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections import defaultdict
 from pathlib import Path
 from typing import Callable
 
 from vrw.eval.metrics import sample_cer, score
-from vrw.text import tone_style_key
+from vrw.text import normalize_text
 
 CHUNK = 64
 N_WORST = 50
@@ -38,7 +39,10 @@ def _resolve(test_dir: Path, names: list[str] | None) -> dict[str, Path]:
 
 
 def _load_glossary(glossary_dir):
-    if glossary_dir is None or not Path(glossary_dir).exists():
+    if glossary_dir is None:
+        return None
+    if not Path(glossary_dir).exists():
+        logging.warning("glossary dir %s missing; term_accuracy will be None", glossary_dir)
         return None
     from vrw.noise.inject import load_injector_glossary
     return load_injector_glossary(glossary_dir)
@@ -63,7 +67,7 @@ def evaluate_preds(rows: list[dict], glossary=None) -> tuple[dict, list[dict]]:
             by_dom[r["domain"]].append(r)
         m["by_domain"] = {d: {**sc(x), "n": len(x)} for d, x in sorted(by_dom.items())}
         result[t] = m
-        scored = sorted(((sample_cer(tone_style_key(r["hyp"]), tone_style_key(r["ref"])), r) for r in rs),
+        scored = sorted(((sample_cer(normalize_text(r["hyp"]), normalize_text(r["ref"])), r) for r in rs),
                         key=lambda x: -x[0])
         worst += [{"test": t, "id": r["id"], "domain": r["domain"], "cer": c,
                    "src": r["src"], "hyp": r["hyp"], "ref": r["ref"]} for c, r in scored[:N_WORST]]

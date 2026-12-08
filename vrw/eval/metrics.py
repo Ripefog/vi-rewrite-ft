@@ -1,7 +1,8 @@
 """Eval metrics for spelling-correction / rewrite outputs.
 
-Everything is computed on `tone_style_key(text)` (NFC + old-style tone placement + lowercase), so
-hoà/hòa differences and case differences are never counted as errors.
+Everything is computed on `normalize_text(text)` (NFC, whitespace, old-style tone placement; case is KEPT,
+ruling R41) so hoà/hòa differences are never counted but capitalisation errors are. Term matching alone
+is case-insensitive (lowercased tone_style_key). cer/wer are unclipped (a long hypothesis can exceed 1).
 
 Edit-level P/R/F0.5: gold edits = align_syllables(src, ref), pred edits = align_syllables(src, hyp)
 (fold=False). A pred edit is a TP iff a gold edit has the same src_span and the same tgt_text.
@@ -16,13 +17,14 @@ and one wrong token inside a coarse block costs one FP + one FN rather than seve
 """
 from __future__ import annotations
 
+import logging
 import re
 from collections import Counter
 
 from rapidfuzz.distance import Levenshtein
 
 from vrw.eval.align import align_syllables
-from vrw.text import tone_style_key
+from vrw.text import normalize_text, tone_style_key
 
 _DIGITS = re.compile(r"\d+")
 _WORD = re.compile(r"\w+")
@@ -63,12 +65,14 @@ def score(srcs, hyps, refs, glossary=None, domains=None) -> dict:
     """Corpus metrics. `glossary`: {domain: [Term]} (use noise.inject.load_injector_glossary);
     `domains`: per-sample domain, required for term_accuracy (None -> term_accuracy None)."""
     assert len(srcs) == len(hyps) == len(refs)
-    S = [tone_style_key(x) for x in srcs]
-    H = [tone_style_key(x) for x in hyps]
-    R = [tone_style_key(x) for x in refs]
+    S = [normalize_text(x) for x in srcs]
+    H = [normalize_text(x) for x in hyps]
+    R = [normalize_text(x) for x in refs]
     tp = n_pred = n_gold = 0
     cd = cl = wd = wl = 0
     n_id = n_id_bad = n_exact = n_num = 0
+    if glossary and domains is None:
+        logging.warning("score(): glossary given without domains; term_accuracy will be None")
     idx = {d: _TermIndex(ts) for d, ts in (glossary or {}).items()} if domains is not None else {}
     t_total = t_hit = 0
     for i, (s, h, r) in enumerate(zip(S, H, R)):
@@ -88,7 +92,7 @@ def score(srcs, hyps, refs, glossary=None, domains=None) -> dict:
         n_num += Counter(_DIGITS.findall(hyps[i])) == Counter(_DIGITS.findall(refs[i]))
         ti = idx.get(domains[i]) if domains is not None else None
         if ti is not None and ti.lengths:
-            cr, ch = ti.count(r), ti.count(h)
+            cr, ch = ti.count(r.lower()), ti.count(h.lower())
             for g, n in cr.items():
                 t_total += n
                 t_hit += min(n, ch.get(g, 0))

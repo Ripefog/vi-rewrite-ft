@@ -80,3 +80,9 @@ def test_run_eval_and_eval_preds(tmp_path):
     assert main(["eval-preds", "--preds", str(out / "r.preds.jsonl"), "--run-name", "r2",
                  "--out", str(out), "--glossary", "none"]) == 0
     assert json.loads((out / "r2.json").read_text())["test_x"]["f05"] == 1.0
+
+
+def test_capitalisation_counts():
+    r = score(["tôi đi hoc"], ["Tôi đi học"], ["tôi đi học"])
+    assert r["exact_match"] == 0.0 and r["precision"] == 0.5 and r["recall"] == 1.0
+    assert score(["x"], ["hoà"], ["hòa"])["exact_match"] == 1.0
