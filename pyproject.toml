@@ -29,3 +29,6 @@ include = ["vrw*"]
 addopts = "-m 'not network'"
 testpaths = ["tests"]
 markers = ["network: tests that need network access"]
+
+[tool.setuptools.package-data]
+"vrw.noise" = ["*.tsv"]

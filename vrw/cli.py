@@ -1,4 +1,4 @@
-"""CLI: python -m vrw.cli fetch|adapt [--only a,b] | peek <name> -n N | clean | glossary"""
+"""CLI: python -m vrw.cli fetch|adapt [--only a,b] | peek <name> -n N | clean | glossary | noise-demo"""
 from __future__ import annotations
 
 import argparse
@@ -120,6 +120,50 @@ def clean(interim: str, out: str, reports: str, workers: int, dropped_dir: str |
     return 0
 
 
+def noise_demo(clean_dir: str, glossary_dir: str, profiles: str, profile: str, n: int, seed: int,
+               max_words: int) -> int:
+    """Print n noised samples from data/clean (kind=clean records) for eyeballing."""
+    from vrw.noise.inject import NoiseInjector, load_injector_glossary
+    from vrw.text import _units
+
+    rng = random.Random(seed)
+    files = sorted(Path(clean_dir).glob("*.jsonl"))
+    pool = []
+    for f in files:  # reservoir of up to 4n candidate texts per clean source
+        res, seen = [], 0
+        with f.open(encoding="utf-8") as fh:
+            for line in fh:
+                if '"kind": "clean"' not in line:
+                    continue
+                seen += 1
+                if len(res) < 4 * n:
+                    res.append(line)
+                elif (j := rng.randrange(seen)) < 4 * n:
+                    res[j] = line
+        pool.extend(res)
+    rng.shuffle(pool)
+    inj = NoiseInjector(profiles, load_injector_glossary(glossary_dir), None, seed)
+    shown = 0
+    for line in pool:
+        if shown >= n:
+            break
+        r = json.loads(line)
+        text, words = "", 0
+        for u in _units(r["text"]):  # keep samples short enough to read
+            if words and words + len(u.split()) > max_words:
+                break
+            text, words = text + u, words + len(u.split())
+        text = text.strip()
+        s = inj.inject(text, r["domain"], profile)
+        if s is None:
+            continue
+        shown += 1
+        print(f"--- [{r['domain']}/{r['source']}] n_edits={s.n_edits} ops={','.join(s.ops)}")
+        print(f"tgt: {s.tgt}")
+        print(f"src: {s.src}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="vrw")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -146,7 +190,17 @@ def main(argv: list[str] | None = None) -> int:
     gl.add_argument("--lexicon", default="data/raw")
     gl.add_argument("--out", default="data/glossary")
     gl.add_argument("--only", default=None, help="comma-separated domains")
+    nd = sub.add_parser("noise-demo")
+    nd.add_argument("--n", type=int, default=50)
+    nd.add_argument("--profile", default="llm")
+    nd.add_argument("--seed", type=int, default=42)
+    nd.add_argument("--max-words", type=int, default=40)
+    nd.add_argument("--clean", default="data/clean")
+    nd.add_argument("--glossary", default="data/glossary")
+    nd.add_argument("--profiles", default="configs/noise_profiles.yaml")
     a = ap.parse_args(argv)
+    if a.cmd == "noise-demo":
+        return noise_demo(a.clean, a.glossary, a.profiles, a.profile, a.n, a.seed, a.max_words)
     if a.cmd == "glossary":
         from vrw import glossary
         return glossary.run(a.clean, a.lexicon, a.out, [x for x in a.only.split(",") if x] if a.only else None)
