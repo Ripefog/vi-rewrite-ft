@@ -17,8 +17,8 @@ seed: 42
 # (Unsloth's finetune_attention_modules=True flags would also pick attn_hyper_connection.* (4-dim outputs),
 # hyper_connection_mixer.* and in_proj_a/b: 312 modules / 65.2M params; set target_modules: null for that.)
 target_modules: '.*language_model\.layers\.\d+\.(?:self_attn\.(?:q_proj|k_proj|v_proj|o_proj)|linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj))'
-lora_r: 32
-lora_alpha: 64
+lora_r: 16
+lora_alpha: 32   # alpha/r = 2 kept
 lora_dropout: 0.0
 
 max_seq_length: 1024
