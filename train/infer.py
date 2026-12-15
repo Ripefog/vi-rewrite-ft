@@ -179,6 +179,8 @@ def main():
     ap.add_argument("--no_fast_moe", action="store_true", help="MiniCPM: use the reference per-expert loop")
     ap.add_argument("--offload_layers", default="0", help="Qwen4: Unsloth block swap layer count or 'auto'")
     ap.add_argument("--max_batch_tokens", type=int, default=48000)
+    ap.add_argument("--prefetch", action="store_true",
+                    help="eval: generate all test items in --batch_size batches first, then score via run_eval")
     ap.add_argument("--vram_cap_gib", type=float, default=None, help="cap this process's VRAM (shared GPU)")
     a = ap.parse_args()
 
@@ -196,8 +198,21 @@ def main():
                      fast_moe=not a.no_fast_moe, offload_layers=offload)
     t0 = time.time()
     if a.eval:
-        from vrw.eval.run import run_eval
-        res = run_eval(pred, Path(a.test_dir), Path(a.eval_out), test_names=a.tests, limit=a.limit,
+        from vrw.eval.run import _read, _resolve, run_eval
+        predict_fn = pred
+        if a.prefetch:
+            # Generate every test item up front in large length-sorted batches (run_eval only hands out chunks
+            # of 64; with batch > ~16 every decode step touches nearly all 256 FP8 experts, so wider batches are
+            # almost free), then let the unchanged run_eval look the hypotheses up.
+            items = []
+            for path in _resolve(Path(a.test_dir), a.tests).values():
+                for r in _read(path, a.limit):
+                    items.append({"id": r["id"], "src": r["src"], "domain": r["domain"],
+                                  "messages": [m for m in r["messages"] if m["role"] != "assistant"]})
+            hyps = pred(items)
+            cache = {(it["id"], it["src"]): h for it, h in zip(items, hyps)}
+            predict_fn = lambda chunk: [cache[(it["id"], it["src"])] for it in chunk]  # noqa: E731
+        res = run_eval(predict_fn, Path(a.test_dir), Path(a.eval_out), test_names=a.tests, limit=a.limit,
                        run_name=a.run_name)
         summary = {t: {k: v for k, v in m.items() if k != "by_domain"} for t, m in res.items()}
         print(json.dumps(summary, ensure_ascii=False, indent=1))
